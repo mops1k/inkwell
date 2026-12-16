@@ -67,6 +67,7 @@ struct SystemStatus {
   uint16_t batteryPercent;
   bool charging;
   uint32_t uptimeSeconds;
+  bool sdAvailable;
   uint64_t sdTotalBytes;
   uint64_t sdUsedBytes;
   uint64_t sdFreeBytes;
@@ -107,6 +108,7 @@ struct SystemStatus {
     s.charging = gpio.isUsbConnected();
     s.uptimeSeconds = millis() / 1000;
     s.macAddress = WiFi.macAddress().c_str();
+    s.sdAvailable = Storage.ready();
     s.sdTotalBytes = 0;
     s.sdUsedBytes = 0;
     s.sdFreeBytes = 0;

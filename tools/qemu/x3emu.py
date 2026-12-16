@@ -475,6 +475,7 @@ class Emulator:
     def __init__(self, firmware: Path | str | None = None, *, work_dir: Path | str | None = None,
                  fw_dir: Path | str | None = None, fresh_flash: bool = False,
                  fresh_sd: bool = False, sd_image: Path | str | None = None,
+                 no_sd: bool = False, sd_insert_ms: int | None = None,
                  extra_args: tuple[str, ...] = (),
                  adc_trace: bool = False, panel_trace: bool = False,
                  sd_trace: bool = False, reset_nvs: bool = True):
@@ -492,6 +493,8 @@ class Emulator:
 
         self.fresh_flash = fresh_flash
         self.fresh_sd = fresh_sd
+        self.no_sd = no_sd
+        self.sd_insert_ms = sd_insert_ms
         self.reset_nvs = reset_nvs
         self.extra_args = tuple(extra_args)
         self.adc_trace = adc_trace
@@ -513,7 +516,8 @@ class Emulator:
                      force=self.fresh_flash)
         if self.reset_nvs:
             reset_nvs_region(self.flash)
-        ensure_sd(self.sd, force=self.fresh_sd)
+        if not self.no_sd:
+            ensure_sd(self.sd, force=self.fresh_sd)
         self.frames_path.unlink(missing_ok=True)
         self.frames.reset()
 
@@ -531,11 +535,19 @@ class Emulator:
         env["SSISD_TRACE"] = "1" if self.sd_trace else "0"
         env["XTEINK_PANEL_TRACE_BUSY"] = "1" if self.panel_trace else "0"
         env["XTEINK_ADC_TRACE"] = "1" if self.adc_trace else "0"
+        if self.sd_insert_ms:
+            env["XTEINK_SD_INSERT_MS"] = str(self.sd_insert_ms)
+        machine = "esp32c3,xteink-panel=xteink-panel"
+        sd_args: list[str] = []
+        if self.no_sd:
+            machine += ",xteink-no-sd=on"
+        else:
+            sd_args = ["-drive", f"file={self.sd},if=sd,format=raw"]
         cmd = [str(QEMU_BIN), "-display", "none", "-monitor", "none",
                "-serial", f"file:{self.uart_log}",
-               "-machine", "esp32c3,xteink-panel=xteink-panel",
+               "-machine", machine,
                "-drive", f"file={self.flash},if=mtd,format=raw",
-               "-drive", f"file={self.sd},if=sd,format=raw",
+               *sd_args,
                "-chardev", f"file,id=xteink-panel,path={self.frames_path}",
                "-chardev", f"socket,id=keys,host=127.0.0.1,port={self.port},server=on,wait=off",
                "-device", f"xteink-buttons,chardev=keys,{BUTTON_DEVICE_ARGS}",

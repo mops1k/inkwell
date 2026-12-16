@@ -1,5 +1,7 @@
 #include "WifiRadioGuard.h"
 
+#include <BoardConfig.h>
+
 #include <cstdint>
 
 #include <Logging.h>
@@ -20,10 +22,16 @@ constexpr uint32_t kQemuOriginMagic = 0x51454d55u;  // 'QEMU' little endian
 }  // namespace
 
 bool wifiRadioAvailable() {
+#if FREEINK_MCU_C3
   // Constant for the lifetime of the boot; read once.
   static const bool available =
       *reinterpret_cast<volatile uint32_t*>(kSysconOriginRegister) != kQemuOriginMagic;
   return available;
+#else
+  // The SYSCON 'origin' probe is an ESP32-C3 QEMU marker; on Xtensa (X4 Pro)
+  // that address is not a radio indicator. Treat the radio as present.
+  return true;
+#endif
 }
 
 #ifdef XTEINK_WRAP_ESP_WIFI_INIT

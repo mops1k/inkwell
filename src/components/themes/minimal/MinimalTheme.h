@@ -41,5 +41,5 @@ class MinimalTheme final : public LyraTheme {
                 const std::function<UIIcon(int index)>& rowIcon, const std::function<std::string(int index)>& rowValue,
                 bool highlightValue, int rowHeightOverride = 0) const override;
   void drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs, bool selected,
-                  bool fullWidth = false) const override;
+                  bool fullWidth = false, std::vector<Rect>* cellRects = nullptr) const override;
 };

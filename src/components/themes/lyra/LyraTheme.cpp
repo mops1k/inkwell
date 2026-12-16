@@ -32,6 +32,7 @@
 #include "components/icons/wifi.h"
 #include "fontIds.h"
 #include "util/BookArchiveUtils.h"
+#include "util/ButtonHintHitTest.h"
 #include "util/TabBarLayout.h"
 
 // Internal constants
@@ -241,7 +242,8 @@ void LyraTheme::drawSubHeader(const GfxRenderer& renderer, Rect rect, const char
 }
 
 void LyraTheme::drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs, bool selected,
-                           bool fullWidth) const {
+                           bool fullWidth, std::vector<Rect>* cellRects) const {
+  if (cellRects) cellRects->assign(tabs.size(), Rect{});
   int currentX = rect.x + LyraMetrics::values.contentSidePadding;
 
   std::vector<int> widths;
@@ -263,6 +265,7 @@ void LyraTheme::drawTabBar(const GfxRenderer& renderer, Rect rect, const std::ve
       const auto cell = TabBarLayout::cell(widths, static_cast<int>(index), rect.x, rect.width,
                                            LyraMetrics::values.contentSidePadding);
       if (cell.width <= 0) continue;
+      if (cellRects) (*cellRects)[index] = Rect{cell.x, rect.y, cell.width, rect.height};
       horizontalPadding = std::min(horizontalPadding, cell.width / 2);
       const int textSpace = std::max(0, cell.width - 2 * horizontalPadding);
       if (textWidth > textSpace) {
@@ -449,6 +452,8 @@ void LyraTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
   constexpr int buttonHeight = 78;                                       // Height on screen (width when rotated)
   constexpr int buttonMargin = 0;
 
+  button_hint::Registry::getInstance().clearSide();
+
   if (gpio.deviceIsX3()) {
     // X3 layout: Up on left side, Down on right side, positioned higher
     constexpr int x3ButtonY = 155;
@@ -458,6 +463,8 @@ void LyraTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
                                true, true);
       const int textWidth = renderer.getTextWidth(SMALL_FONT_ID, topBtn);
       renderer.drawTextRotated90CW(SMALL_FONT_ID, buttonMargin, x3ButtonY + (buttonHeight + textWidth) / 2, topBtn);
+      button_hint::Registry::getInstance().addSide(buttonMargin, x3ButtonY, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Up);
     }
 
     if (bottomBtn != nullptr && bottomBtn[0] != '\0') {
@@ -466,6 +473,8 @@ void LyraTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
                                true);
       const int textWidth = renderer.getTextWidth(SMALL_FONT_ID, bottomBtn);
       renderer.drawTextRotated90CW(SMALL_FONT_ID, rightX, x3ButtonY + (buttonHeight + textWidth) / 2, bottomBtn);
+      button_hint::Registry::getInstance().addSide(rightX, x3ButtonY, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Down);
     }
   } else {
     // X4 layout: Both buttons stacked on right side
@@ -475,11 +484,15 @@ void LyraTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
     if (topBtn != nullptr && topBtn[0] != '\0') {
       renderer.drawRoundedRect(x, topHintButtonY, buttonWidth, buttonHeight, 1, cornerRadius, true, false, true, false,
                                true);
+      button_hint::Registry::getInstance().addSide(x, topHintButtonY, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Up);
     }
 
     if (bottomBtn != nullptr && bottomBtn[0] != '\0') {
       renderer.drawRoundedRect(x, topHintButtonY + buttonHeight + 5, buttonWidth, buttonHeight, 1, cornerRadius, true,
                                false, true, false, true);
+      button_hint::Registry::getInstance().addSide(x, topHintButtonY + buttonHeight + 5, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Down);
     }
 
     for (int i = 0; i < 2; i++) {

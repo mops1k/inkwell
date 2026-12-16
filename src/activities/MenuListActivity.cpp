@@ -5,6 +5,7 @@
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
 #include "settings/SettingsSubmenuActivity.h"
+#include "util/ListLayout.h"
 
 void MenuListActivity::initMenuList() {
   const int count = static_cast<int>(menuItems.size());
@@ -55,6 +56,17 @@ std::string MenuListActivity::getItemValueString(int index) const { return menuI
 
 void MenuListActivity::drawMenuList(const Rect& rect, const int rowHeightOverride) {
   const int count = static_cast<int>(menuItems.size());
+  const int rowHeight = rowHeightOverride > 0 ? rowHeightOverride : UITheme::getInstance().getMetrics().listRowHeight;
+  listHitGeometry_ = {};
+  listHitGeometry_.x = rect.x;
+  listHitGeometry_.y = rect.y;
+  listHitGeometry_.width = rect.width;
+  listHitGeometry_.height = rect.height;
+  listHitGeometry_.rowHeight = rowHeight;
+  listHitGeometry_.itemCount = count;
+  listHitGeometry_.selectedIndex = selectedIndex;
+  listHitGeometry_.valid = count > 0 && rowHeight > 0 && rect.height >= rowHeight;
+
   GUI.drawList(
       renderer, rect, count, selectedIndex, [this](int index) { return menuItems[index].getTitle(); }, nullptr, nullptr,
       [this](int index) { return getItemValueString(index); }, true, rowHeightOverride);
@@ -82,4 +94,52 @@ void MenuListActivity::loop() {
     return;
   }
   handleNavigation();
+}
+
+bool MenuListActivity::onTouchTap(const int x, const int y) {
+  const auto& geometry = listHitGeometry_;
+  if (!geometry.valid) return false;
+
+  const Rect rect{geometry.x, geometry.y, geometry.width, geometry.height};
+  const int index = UITheme::listRowIndexAt(rect, geometry.itemCount, geometry.selectedIndex, geometry.rowHeight, x, y);
+  if (index < 0 || index >= static_cast<int>(menuItems.size())) return true;
+
+  const auto& item = menuItems[index];
+  if (item.isSeparator || UITheme::isSeparatorTitle(item.getTitle())) return true;
+
+  selectedIndex = index;
+  toggleCurrentItem();
+  return true;
+}
+
+bool MenuListActivity::onTouchSwipe(const int xStart, const int yStart, const int xEnd, const int yEnd) {
+  const auto& geometry = listHitGeometry_;
+  if (!geometry.valid || geometry.itemCount <= 0 || geometry.rowHeight <= 0) return false;
+  const int dx = xEnd - xStart;
+  const int dy = yEnd - yStart;
+  const int adx = dx < 0 ? -dx : dx;
+  const int ady = dy < 0 ? -dy : dy;
+  if (ady <= adx || dy == 0) return false;
+  if (xStart < geometry.x || xStart >= geometry.x + geometry.width || yStart < geometry.y ||
+      yStart >= geometry.y + geometry.height) {
+    return false;
+  }
+
+  const int pageItems = geometry.height / geometry.rowHeight;
+  if (pageItems <= 0) return false;
+  const int pageStart =
+      ListLayout::pageStartForDirection(selectedIndex, geometry.itemCount, pageItems, dy < 0 ? 1 : -1);
+  if (pageStart < 0) return true;
+
+  int target = pageStart;
+  for (int i = pageStart; i < geometry.itemCount && i < pageStart + pageItems; ++i) {
+    const auto& item = menuItems[i];
+    if (!item.isSeparator && !UITheme::isSeparatorTitle(item.getTitle())) {
+      target = i;
+      break;
+    }
+  }
+  selectedIndex = target;
+  requestUpdate();
+  return true;
 }

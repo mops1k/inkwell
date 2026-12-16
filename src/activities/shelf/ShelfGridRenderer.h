@@ -59,8 +59,9 @@ struct ChipsRow {
 
 constexpr int kChipsRowHeight = 34;
 // Footer strip: book count and sort order on the left, page counter on the
-// right. Reserved out of the page area so the cells never overdraw it.
-constexpr int kFooterHeight = 20;
+// right. Reserved out of the page area so the cells never overdraw it, and
+// tall enough for the caption line plus a gap above the bottom hint bar.
+constexpr int kFooterHeight = 34;
 
 // The area the cells are laid out in: the page minus the browse row and the
 // footer strip.
@@ -71,6 +72,9 @@ Rect chipsRowBounds(const GridArea& area);
 Rect footerRowBounds(const GridArea& area);
 // Draws the row. No-op when the row has no chips.
 void drawChipsRow(GfxRenderer& renderer, const GridArea& pageArea, const ChipsRow& row);
+// Touch hit-testing for the browse row. Returns the chip index under (x, y), or
+// -1. Uses the same label widths and overflow rule as drawChipsRow().
+int chipIndexAt(const GfxRenderer& renderer, const GridArea& pageArea, const ChipsRow& row, int x, int y);
 
 struct PageView {
   const CellView* cells = nullptr;
@@ -83,6 +87,9 @@ struct PageView {
   GridArea pageArea{};
   ChipsRow chips;
   const char* emptyText = "";
+  // Optional second line under the empty text (e.g. "insert a card"), wrapped
+  // to the page width by the renderer. Empty for the ordinary empty states.
+  const char* emptyHint = "";
   // What Confirm does in that empty state ("Обновить библиотеку" / "Снять
   // фильтр"), drawn under the empty text so the screen states the way out
   // instead of leaving the user on a dead grid.
@@ -114,13 +121,16 @@ GridMetrics gridMetrics(const GridArea& area);
 
 // How many books fit on one page.
 int pageCapacity(const GridMetrics& metrics);
+// Touch hit-testing for the visible cell slots. Returns the cell index under
+// (x, y), or -1. Geometry is the same cellBounds() the grid draws with.
+int cellIndexAt(const GridMetrics& metrics, int count, int x, int y);
 
 // How the library presents its books. Both presentations share the page model
 // (cells, selection, footer, browse row): the mode only changes the geometry and
 // the drawing of one page, so the activity keeps one focus model.
 enum class ShelfView : uint8_t { Grid = 0, List };
 
-const char* shelfViewName(ShelfView view);      // stable JSON name, never UI text
+const char* shelfViewName(ShelfView view);  // stable JSON name, never UI text
 ShelfView shelfViewFromName(std::string_view name);
 
 // One line per book: mini cover, title, author, progress and format badge. Four to
@@ -135,10 +145,11 @@ struct RowMetrics {
 RowMetrics listMetrics(const GridArea& area);
 int listPageCapacity(const RowMetrics& metrics);
 Rect listRowBounds(const RowMetrics& metrics, int indexInPage);
+int listRowIndexAt(const RowMetrics& metrics, int count, int x, int y);
 // One row of the list presentation, shared by the full page draw and the partial
 // refresh when the focus moves, so both stay identical.
-void drawShelfRow(GfxRenderer& renderer, const RowMetrics& metrics, const CellView& cell, int indexInPage,
-                  int selected, const char* noCoverText);
+void drawShelfRow(GfxRenderer& renderer, const RowMetrics& metrics, const CellView& cell, int indexInPage, int selected,
+                  const char* noCoverText);
 void drawShelfListPage(GfxRenderer& renderer, const RowMetrics& metrics, const PageView& page);
 
 // Draws cells, selection frame and the page footer. Assumes the caller already
@@ -184,6 +195,9 @@ struct OverlayGeometry {
 
 // Row rectangle (a little taller than the row so the focus fill is covered).
 Rect overlayRowBounds(const OverlayGeometry& geometry, int itemIndex);
+// Touch hit-testing for a scrolled overlay list. Returns the absolute item index
+// under (x, y), or -1.
+int overlayItemAt(const OverlayGeometry& geometry, int itemCount, int x, int y);
 
 // Centered list overlay (book menu, filter categories, filter values). Shared
 // with the host harness so a screenshot of the filter flow is the real widget:

@@ -113,8 +113,38 @@ constexpr char manifestAliases[] = R"({
   ]
 })";
 
+// The X4 Pro is a separate ESP32-S3 image. A Pro device must choose its own
+// application even though the shared X3/X4 C3 application is listed first.
+constexpr char manifestMultiBoard[] = R"({
+  "version": "1.2.0",
+  "file": "inkwell-1.2.0.bin",
+  "devices": ["X3", "X4"],
+  "applications": [
+    {
+      "file": "inkwell-1.2.0.bin",
+      "bytes": 100,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "devices": ["X3", "X4"]
+    },
+    {
+      "file": "inkwell-1.2.0-x4pro.bin",
+      "bytes": 60,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "devices": ["X4 Pro"]
+    },
+    {
+      "file": "firmware-x4pro.bin",
+      "bytes": 60,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "devices": ["X4 Pro"]
+    }
+  ]
+})";
+
 const char* const kX3[] = {"X3"};
 const char* const kX4[] = {"X4"};
+const char* const kX4Pro[] = {"X4 Pro"};
+const char* const kForeign[] = {"X5"};
 
 std::unique_ptr<FirmwareManifestParser> parse(const char* json, const char* const* devices, size_t count,
                                               size_t chunkSize = 0) {
@@ -207,6 +237,37 @@ TEST(FirmwareManifestParser, ApplicationWithoutDevicesIsNotSelectable) {
   // An entry that names no board cannot claim to fit ours: the device must not
   // fall back to "any image" when the manifest is malformed.
   const auto parser = parse(manifestNoDevices, kX3, 1);
+
+  EXPECT_FALSE(parser->hasSelected());
+}
+
+TEST(FirmwareManifestParser, SelectsSharedC3ApplicationForX3) {
+  const auto parser = parse(manifestMultiBoard, kX3, 1);
+
+  ASSERT_TRUE(parser->hasSelected());
+  EXPECT_STREQ(parser->selectedFile(), "inkwell-1.2.0.bin");
+  EXPECT_STREQ(parser->selectedSha256(), "1111111111111111111111111111111111111111111111111111111111111111");
+  EXPECT_EQ(parser->selectedBytes(), 100u);
+}
+
+TEST(FirmwareManifestParser, SelectsSharedC3ApplicationForX4) {
+  const auto parser = parse(manifestMultiBoard, kX4, 1);
+
+  ASSERT_TRUE(parser->hasSelected());
+  EXPECT_STREQ(parser->selectedFile(), "inkwell-1.2.0.bin");
+}
+
+TEST(FirmwareManifestParser, SelectsX4ProApplicationForX4Pro) {
+  const auto parser = parse(manifestMultiBoard, kX4Pro, 1);
+
+  ASSERT_TRUE(parser->hasSelected());
+  EXPECT_STREQ(parser->selectedFile(), "inkwell-1.2.0-x4pro.bin");
+  EXPECT_STREQ(parser->selectedSha256(), "2222222222222222222222222222222222222222222222222222222222222222");
+  EXPECT_EQ(parser->selectedBytes(), 60u);
+}
+
+TEST(FirmwareManifestParser, ForeignBoardSelectsNothing) {
+  const auto parser = parse(manifestMultiBoard, kForeign, 1);
 
   EXPECT_FALSE(parser->hasSelected());
 }

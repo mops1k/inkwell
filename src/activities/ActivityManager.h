@@ -62,6 +62,13 @@ class ActivityManager {
 
   void exitActivity(const RenderLock& lock);
 
+  // Central touch routing: map queued gestures to logical screen coordinates and
+  // dispatch global gestures, reader page turns, or activity hit-testing. Also
+  // synthesizes activity-local button events for screens that only implement the
+  // button input model.
+  void handleTouchInput();
+  void injectTouchFallback(MappedInputManager::Button button);
+
   // Pending activity to be launched on next loop iteration
   std::unique_ptr<Activity> pendingActivity;
   enum class PendingAction { None, Push, Pop, Replace };

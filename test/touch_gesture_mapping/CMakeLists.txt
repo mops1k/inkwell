@@ -1,0 +1,4 @@
+add_executable(TouchGestureMappingTest TouchGestureMappingTest.cpp)
+target_include_directories(TouchGestureMappingTest PRIVATE ${REPO_ROOT}/src)
+target_link_libraries(TouchGestureMappingTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(TouchGestureMappingTest)

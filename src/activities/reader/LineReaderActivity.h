@@ -106,5 +106,7 @@ class LineReaderActivity : public Activity {
   void onExit() override;
   void loop() override;
   bool isReaderActivity() const override { return true; }
+  bool hasReaderTouchZones() const override { return true; }
+  bool onTouchTap(int x, int y) override;
   bool shouldSkipPeriodicUpdate() const override;
 };

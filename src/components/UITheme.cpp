@@ -399,6 +399,7 @@ void UITheme::drawCoverProgressBadge(const GfxRenderer& renderer, Rect coverRect
 }
 
 UIIcon UITheme::getFileIcon(const std::string& filename) {
+  if (filename.empty()) return File;
   if (filename.back() == '/') {
     return Folder;
   }
@@ -461,4 +462,9 @@ int UITheme::getStatusBarBottomHeight(const bool forceStatusItems) {
 
 int UITheme::getStatusBarHeight(const bool forceStatusItems) {
   return getStatusBarTopHeight(forceStatusItems) + getStatusBarBottomHeight(forceStatusItems);
+}
+
+int UITheme::listRowIndexAt(const Rect& rect, const int itemCount, const int selectedIndex, const int rowHeight,
+                            const int x, const int y) {
+  return ListLayout::rowIndexAt(rect.x, rect.y, rect.width, rect.height, itemCount, selectedIndex, rowHeight, x, y);
 }

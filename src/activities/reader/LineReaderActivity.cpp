@@ -67,6 +67,13 @@ void LineReaderActivity::onExit() {
   txt.reset();
 }
 
+bool LineReaderActivity::onTouchTap(const int x, const int y) {
+  (void)x;
+  (void)y;
+  // The wake input guard swallows buttons; a tap during that window must not leak page events.
+  return inputDrainGuard.active;
+}
+
 void LineReaderActivity::loop() {
   const bool drainActive = inputDrainGuard.shouldDrain(mappedInput);
   if (!drainActive && drainWasActive) {

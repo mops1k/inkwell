@@ -20,6 +20,9 @@ uint8_t MappedInputManager::rawIndex(Button b) const {
   return static_cast<uint8_t>(b);
 }
 bool MappedInputManager::isPressed(Button b) const { return gpio.held[rawIndex(b)]; }
+// ButtonEventManager::drain() drops queued raw edges on transition; this minimal host
+// build links no MappedInputManager.cpp, so mirror just that edge-queue flush.
+void MappedInputManager::flushRawEdges() const { gpio.flushButtonEdges(); }
 
 using B = MappedInputManager::Button;
 using T = ButtonEventManager::PressType;

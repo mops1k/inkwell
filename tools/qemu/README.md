@@ -66,6 +66,7 @@ ninja -C build qemu-system-riscv32
 | `0024-qemu-sd-spi-r1-and-status.patch` | **Q6:** `sd.c` в SPI-режиме отвечает настоящим R1 даже на illegal-команду (раньше отдавал 0 байт, и `ssi-sd` подставлял `0x04`), а `CMD13` в SPI отдаёт 32-битный статус (из него `ssi-sd` собирает R2 из 2 байт), а не 16 байт CSD |
 | `0025-xteink-uc8253-screen-state-and-4level-frame.patch` | **Q7:** панель хранит не только обе RAM-плоскости, но и **скомпонованный экран** (2 бита на пиксель: 0 paper / 1 light gray / 2 dark gray / 3 black) и отдаёт его в записи кадра как плоскости 3–4 (`planes=4`, `version=2`, флаг `0x2` = «refresh был 4-градационным»). Плюс распознавание 4-градационной пары по хвосту транзакции: `DTM1` (LSB) и сразу за ним `DTM2` (MSB), причём первый payload — не константная заливка `0xFF`. Раньше читалка выглядела чёрной, потому что инструменты рендерили код AA-плоскостей как BW-картинку |
 | `0026-esp32c3-deep-sleep-crc-and-wake.patch` | **Q8, фикс холодной паники:** SYSTEM-блок C3 получает `SYSTEM_RTC_FASTMEM_CONFIG`/`RTC_FASTMEM_CRC` (запрос CRC по RTC fast memory завершается сразу — выставляется `RTC_MEM_CRC_FINISH`, который опрашивает `rtc_deep_sleep_start()`), а запись `RTC_CNTL_STATE0.SLEEP_EN` моделируется как реальное пробуждение: сброс машины с причиной `ESP32C3_DEEPSLEEP_RESET` (`rst:0x5 (DSLEEP)`). Без этого глубокий сон (а прошивка уходит в него на холодной загрузке, когда wake-gate отклоняет незажатый Power) навсегда зависал в `rtc_sleep.c:302`, ловил interrupt watchdog (`Guru Meditation … Interrupt wdt timeout on CPU0`, `rst:0xc`) и перезагружал чип |
+| `0027-xteink-no-sd-machine-option.patch` | **Ф4.2:** свойство машины `xteink-no-sd=on` не создаёт `ssi-sd`/карту (пустой слот для проверки загрузки без SD); `XTEINK_SD_INSERT_MS=N` держит объект карты с `-drive if=sd` вне шины до таймера и подключает его позже, чтобы проверить `Storage.remount()` по «Обновить библиотеку» без перезагрузки |
 
 Патчи 0005–0007 — этап Q1 (АЦП-кнопки и GPIO-прерывания), их детали в разделах ниже.
 Патчи 0008–0012 — этап Q2 (NVS, GP-SPI2, панель, SD, I2C-фингерпринт).
@@ -74,12 +75,14 @@ ninja -C build qemu-system-riscv32
 патчи 0023–0024 — этап Q6 (запись на microSD, R1/CMD13 в SPI);
 патч 0025 — этап Q7 (скомпонованный экран панели и 4-градационный кадр читалки);
 патч 0026 — этап Q8 (CRC RTC fast memory и пробуждение из deep sleep);
+патч 0027 — Ф4.2 (пустой SD-слот и отложенная вставка карты);
 подробности — в разделах «Q3», «Q4», «Q6», «Q7» и «Q8».
 
-Набор 0001..0026 применяется по порядку с нуля (`patch -p0` из корня дерева). Проверено
-19.11.2026 на чистой распаковке тарбола: все 26 патчей — `patch` без ошибок, затронутые файлы
-после применения совпадают md5 с рабочим деревом, а обратный откат 0025..0017 возвращает
-файлы Q4/Q5/Q6/Q7 к pre-Q4 состоянию (см. «Q7», блок проверки round-trip).
+Набор 0001..0027 применяется по порядку с нуля (`patch -p0` из корня дерева). Патчи 0001..0026
+проверены 19.11.2026 на чистой распаковке тарбола: все 26 патчей — `patch` без ошибок,
+затронутые файлы совпадают md5 с рабочим деревом, обратный откат 0025..0017 возвращает файлы
+Q4/Q5/Q6/Q7 к pre-Q4 состоянию (см. «Q7», блок проверки round-trip). Патч 0027 добавлен
+16.12.2026 и проверен сборкой/прогонами X3 без SD и с отложенной вставкой карты.
 
 
 Про пару `0006`/`0009` (оба правят `hw/gpio/esp32_gpio.c`): исходные версии были
@@ -1453,3 +1456,156 @@ x3emu не передаёт никаких `-nic`/`-netdev`. Фальшивые 
 
 Ориентир по трудозатратам: 4–8 недель одного разработчика, причём п.3 (панель) — основной
 риск. Форк Espressif официально не поддерживается, так что цена поддержки ложится на нас.
+
+---
+
+## X4 Pro (ESP32-S3): отдельная линия QEMU и смоук (F2)
+
+X4 Pro — отдельный таргет Inkwell: ESP32-S3, 16 МБ flash, 8 МБ octal PSRAM, SSD1677
+800×480, GT911, CW2017, BM8563, SDMMC 1-bit, кнопки Up/Down (GPIO0/7) и Power (GPIO3),
+тёплая/холодная подсветка. Линия независима от X3: свой QEMU-бинарник, свои образы
+`build/qemu/x4pro/`, свои сокеты и логи. X3-инструменты (`tools/qemu/smoke.sh`,
+`tools/qemu/x3emu.py`, `.venv/qemu/src`, `tools/qemu/patches`) и `build/qemu/{flash,sd,...}`
+не затрагиваются.
+
+### Патчи S3
+
+`tools/qemu/patches-s3/` — восемь патчей к базе Espressif QEMU 9.2.2 xtensa
+(база — `a807147b1`, «base: Espressif QEMU 9.2.2 xtensa source»):
+GPIO/IRQ (0001), `xteink-buttons` (0002), GPSPI2 (0003), панель X4 Pro (0004:
+SSD1677 с BW/RED-плоскостями, 4-градационным композитом экрана и frame v2),
+I2C+GT911/CW2017/BM8563 (0005; BM8563 — карта регистров PCF8563 0x02..0x08 с
+валидным временем), SENS/ADC+LEDC (0006), машина `esp32s3` (0007), пустой
+SD-слот и отложенная вставка карты (0008: `xteink-no-sd=on`,
+`XTEINK_SD_INSERT_MS`).
+Серия сверена применением к базовым файлам: результат совпал с рабочим
+`.venv/qemu/src-xtensa-base`. Патчи X3 и S3 — разные серии к одной базе, вместе их
+не применять.
+
+    for p in tools/qemu/patches-s3/*.patch; do
+      patch -d /path/to/esp-qemu -p0 --forward < "$PWD/$p"
+    done
+
+### Сборка QEMU и прошивки
+
+    cd .venv/qemu/src-xtensa-base
+    ./configure --target-list=xtensa-softmmu --enable-gcrypt \
+      --disable-gtk --disable-sdl --disable-vnc --disable-docs --disable-tools --disable-werror
+    ninja -C build-xtensa qemu-system-xtensa
+
+    .venv/bin/pio run -e x4pro
+    mkdir -p build/qemu/x4pro/fw
+    cp .pio/build/x4pro/{bootloader.bin,partitions.bin,firmware.bin,firmware.elf} build/qemu/x4pro/fw/
+
+`x4pro-boot.sh` берёт образ из `build/qemu/x4pro/fw`, если его нет — из `.pio/build/x4pro`.
+Для QEMU собирается 16-МБ flash (`--pad-to-size 16MB`); без этого `-m 8M` не принимает образ.
+Релизная сборка `x4pro-gh_release`, OTA, сценарии тача/подсветки и текущие ограничения — в
+[docs/x4-pro.md](../../docs/x4-pro.md).
+
+### Запуск и инъекция
+
+    tools/qemu/x4pro-boot.sh 30
+    QEMU_FRESH_FLASH=1 QEMU_FRESH_SD=1 tools/qemu/x4pro-boot.sh 30
+    tools/qemu/x4pro-smoke.sh
+
+`x4pro-boot.sh` поднимает `-machine esp32s3,psram-octal=on,xteink-panel=x4panel,xteink-touch=x4touch`,
+SD-карту через SDMMC, GT911/Home, кнопки `xteink-buttons` (GPIO0/7/3), открывает сокеты
+`build/qemu/x4pro/touch.sock` и `build/qemu/x4pro/keys.sock`, по умолчанию включает трассы
+GT911 и панели и печатает панику, кадры, события GT911 и содержимое карты. Свежая SD
+наполняется из `build/qemu/sd-books/` (отключается `X4PRO_SD_BOOKS=0`). Режимы без карты и
+с вставкой на ходу: `X4PRO_NO_SD=1 tools/qemu/x4pro-boot.sh 30` (пустой слот) и
+`X4PRO_SD_INSERT_MS=6000 tools/qemu/x4pro-boot.sh 45` (карта появляется через 6 с; после
+«Обновить библиотеку» прошивка монтирует её через `Storage.remount()`).
+
+Пока QEMU работает:
+
+    tools/qemu/x4pro-input.py --socket build/qemu/x4pro/touch.sock touch tap 240 380
+    tools/qemu/x4pro-input.py --socket build/qemu/x4pro/touch.sock touch swipe 300 400 300 200
+    tools/qemu/x4pro-input.py --socket build/qemu/x4pro/touch.sock touch home-tap
+    tools/qemu/x4pro-input.py --socket build/qemu/x4pro/keys.sock key tap up
+
+Команды `touch`: `tap`, `down`, `move`, `up`, `home`, `home-up`, `home-tap`, `swipe`,
+`script FILE` (несколько команд и `sleep 0.2` в одном соединении). Координаты — значения,
+которые уходят в отчёт GT911 как есть; маппинг в экранные делает прошивка. Сокеты принимают
+последовательные подключения; `script` удобен для многошаговой сцены. `key` использует
+символы `u/d/p/b/c/l/r`; в машине X4 Pro разведены только `up`, `down`, `power`.
+
+`x4pro-smoke.sh` — повторяемая проверка: чистит свой `build/qemu/x4pro-smoke` (только внутри
+`build/qemu/`), заливает чистый flash и SD, поднимает образ, ждёт полку, впрыскивает tap/Home
+и `key tap up`, проверяет отсутствие паники, ≥3 кадров, ≥400 непустых строк в последнем кадре,
+`/.crosspoint/shelf/books.json` на карте и трассу `[GT911]`. Занимает около 40 с.
+
+`x4pro-nosd-smoke.sh` — проверка загрузки без SD: первый прогон с `X4PRO_NO_SD=1` (без
+`sd.img` и `-drive if=sd`) убеждается, что полка рисует пустое состояние «SD-карта не
+найдена», Refresh без карты не приводит к панике/перезагрузке, а второй прогон с
+`X4PRO_SD_INSERT_MS=6000` вставляет карту после загрузки и проверяет, что Refresh
+монтирует её и пишет `/.crosspoint/shelf/books.json` с книгой `test.txt`.
+X3-вариант — `tools/qemu/nosd-smoke.sh` (использует `x3emu.Emulator(no_sd=True)` и
+`sd_insert_ms=18000`).
+
+`x4pro-gui.sh` / `x4pro-gui.py` — интерактивное окно для ручной проверки X4 Pro (Phase 8):
+запускает `x4pro-boot.sh` с `X4PRO_OUT=build/qemu/x4pro-gui`, показывает live-кадры в
+портретной ориентации (480×800) с 4 градациями, клики/свайпы мышью отправляет как GT911
+`tap`/swipe, клавиши `Up/Down/P` — в `keys.sock`, `H` — Home, `R` — перезапуск, `O` —
+выбор другого `firmware.bin`, `F12` — PNG-снимок. Требует Tk (tkinter); без него печатает
+подсказку до запуска QEMU. Если Tk отсутствует, `x4pro-gui.sh` автоматически запускает
+`tools/qemu/x4pro-gui-x11.py` — тот же live-интерфейс на libX11/ctypes (без tkinter и
+внешних пакетов; клавиша `O` в X11-варианте не реализована, образ задаётся `--fw-dir`/
+`--firmware`). Опции: `--fw-source auto|pio|snapshot`, `--fw-dir`, `--firmware`,
+`--fresh-flash`, `--fresh-sd`, `--no-sd`, `--scale`, `--out`.
+
+### Кадры
+
+    tools/qemu/x4pro-frame.py --input build/qemu/x4pro/frame.bin --list
+    tools/qemu/x4pro-frame.py --input build/qemu/x4pro/frame.bin --out build/qemu/x4pro/last-frame.png
+
+Кадр — запись `X4PN` версии 2: 4 плоскости 800×480 (BW RAM, RED RAM, скомпонованный экран
+MSB и LSB), 32-байтная шапка, флаг `0x2` у 4-градационного refresh (`--list` печатает
+`gray4`). По умолчанию `--plane screen` рендерит скомпонованный экран в 8-битный PNG
+(paper / light gray / dark gray / black), `--plane bw|red` дают сырые 1-битные RAM-плоскости.
+Монтажный поворот QEMU-модель не применяет: кадр в native-ориентации 800×480.
+
+### Что проверено (16.12.2026)
+
+- `.venv/bin/pio run -e x4pro` и `-e default` — успешно; X3 `tools/qemu/smoke.sh` с новым
+  C3-образом — `SMOKE OK: frames=8 panic=0 books=3`.
+- X4 Pro `x4pro-smoke.sh` — `SMOKE OK: frames=4, shelf rows=475, index on card, GT911 tap/Home accepted`.
+- X4 Pro `x4pro-touch-smoke.sh` — `TOUCH SMOKE OK: frames=14, taps=3, home-taps=1`; кадры
+  читалки помечены `gray4` и содержат 4 оттенка (paper 88.3%, light 1.1%, black 10.6%).
+- X4 Pro `x4pro-frontlight-smoke.sh` — `FRONTLIGHT SMOKE OK` (6 кадров, brightness=87,
+  warmth=50, on=0, btnDoublePower=28).
+- X4 Pro `x4pro-nosd-smoke.sh` — `NO-SD SMOKE OK`: пустая полка без карты (475/480 строк),
+  Refresh без карты без паники, вставка карты через 6 с + Refresh дала индекс с `test.txt`.
+- X3 `nosd-smoke.sh` — `NO-SD SMOKE OK`: пустая полка без карты, Refresh без карты,
+  вставка карты через 18 с + Refresh дала индекс на карте; X3 `smoke.sh` — frames=8,
+  panic=0, books=3.
+- `x4pro-gui.sh --help` и headless-интеграция с реальным QEMU (кадр, tap/swipe/Home,
+  keys, остановка QEMU) прошли; окно требует Tk, в текущем окружении `libtk8.6.so`
+  отсутствует — визуальная часть проверена логически/через fake-Tk harness.
+- BM8563 в модели отдаёт 2026-01-01 12:00:00 по регистрам PCF8563; `HalClock` использует
+  FreeInk `Rtc` на X4 Pro. Сон/пробуждение и точность RTC на железе ещё не проверялись.
+- GT911: прошивка читает контроллер (`[GT911] R`), модель принимает `tap`, `home-tap`,
+  `swipe`; кнопки — через `xteink-buttons`; последовательные подключения к сокетам работают.
+
+### Что поправили в прошивке по ходу F2
+
+- ESP32-S3 — двухъядерный SMP. `taskENTER_CRITICAL(nullptr)` в `ActivityManager` на S3
+  падает в `spinlock_acquire()` (`assert(lock)`), а одноядерный C3 молча игнорировал NULL.
+  Все четыре критические секции переведены на `static portMUX_TYPE activityManagerMux =
+  portMUX_INITIALIZER_UNLOCKED`: это и был цикл падений при первом запуске X4 Pro.
+- Стек сэмплера ввода X4 Pro увеличен до 4 КБ (было 2 КБ): путь с I2C/GT911 глубже
+  C3-шного `analogRead()`; X3 оставлен на 2 КБ.
+- Статический конструктор самокалибровки S3 ADC читает RTC SENS (`0x60008800`), а не
+  APB SAR, поэтому без модели `esp32s3_sens` загрузка висела в `read_cal_channel()`;
+  модель входит в 0006.
+
+### Ограничения
+
+- LEDC — legacy-модель ESP32 (`0x60019000`), не точная S3-периферия: включение/выключение
+  подсветки проходит, ШИМ/яркость — на железе (Ф3/Ф5).
+- USB Serial/JTAG не смоделирован: прикладные `LOG_*` в `uart.log` не попадают; QEMU-гейт
+  опирается на кадры, `[GT911]`-трассу и отсутствие assert/panic.
+- BM8563 теперь используется `HalClock` (FreeInk `Rtc`) и отдаёт в QEMU фиксированное
+  валидное время 2026-01-01 12:00:00 по карте PCF8563; реальный сон/пробуждение и
+  батарейное питание RTC проверяются на железе (Ф5).
+- `-smp 1` для машины `esp32s3` падает; используйте штатные два CPU.

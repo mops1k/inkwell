@@ -32,10 +32,10 @@
 #include <esp_system.h>
 
 #include <algorithm>
-#include <string_view>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 #include "ClipSelectionActivity.h"
 #include "CrossPointSettings.h"
@@ -635,10 +635,9 @@ void EpubReaderActivity::onExit() {
   logReaderMemSnapshot("onExit_before_release");
   // Save a text anchor when leaving the book, before global settings can
   // change the layout. Never replace a pending reflow target with an unfinished page.
-  if (section && readerPhase_ == ReaderPhase::READING && !section->hasActiveBuild() &&
-      footnoteHistory.empty() && !isFullNoteView() && annotationAnchor().empty() &&
-      currentSpineIndex == lastRenderedSpineIndex_ && section->currentPage == lastRenderedPageIndex_ &&
-      section->pageCount == lastRenderedPageCount_) {
+  if (section && readerPhase_ == ReaderPhase::READING && !section->hasActiveBuild() && footnoteHistory.empty() &&
+      !isFullNoteView() && annotationAnchor().empty() && currentSpineIndex == lastRenderedSpineIndex_ &&
+      section->currentPage == lastRenderedPageIndex_ && section->pageCount == lastRenderedPageCount_) {
     const int page = section->currentPage;
     saveProgress(currentSpineIndex, page, section->pageCount, capturePageTextAnchor(*section, page));
     pendingProgressSave.pending.store(false, std::memory_order_relaxed);
@@ -708,6 +707,23 @@ void EpubReaderActivity::onExit() {
   currentPageFootnotes.shrink_to_fit();
   // The tracker owns its metadata; load history only after reader allocations are gone.
   if (!fb2MigrationFailed) globalReadingSessionTracker().end();
+}
+
+bool EpubReaderActivity::onTouchTap(const int x, const int y) {
+  (void)x;
+  (void)y;
+  // The wake input guard must not let a tap leak into the page zones. The FB2
+  // migration notice is confirmable by tapping; a failed notice only closes via Back.
+  if (finishedBookLaunchPending_ || inputDrainGuard.active) {
+    return true;
+  }
+  if (fb2MigrationNotice || fb2MigrationFailed) {
+    if (fb2MigrationNotice && !fb2MigrationFailed) {
+      mappedInput.injectVirtualPress(MappedInputManager::Button::Confirm);
+    }
+    return true;
+  }
+  return false;
 }
 
 void EpubReaderActivity::loop() {
@@ -1039,7 +1055,8 @@ Section::BuildParams EpubReaderActivity::makeSectionBuildParams() const {
   Section::BuildParams p;
   p.fontId = getEffectiveReaderFontId();
   p.lineCompression = getEffectiveReaderLineCompression();
-  p.extraParagraphSpacing = BookTextOverrides::value(bookTextOverrides.paragraphSpacing, SETTINGS.extraParagraphSpacing);
+  p.extraParagraphSpacing =
+      BookTextOverrides::value(bookTextOverrides.paragraphSpacing, SETTINGS.extraParagraphSpacing);
   p.paragraphAlignment = getEffectiveParagraphAlignment();
   p.viewportWidth = layout.viewportWidth;
   p.viewportHeight = layout.viewportHeight;
@@ -2889,11 +2906,9 @@ EpubReaderActivity::RenderLayout EpubReaderActivity::computeRenderLayout() const
     // The front-button hint strip rotates with the device; reserve its actual edge.
     layout.marginTop = std::max(orientedMarginTop, content.y) + 32 + top;
     layout.marginLeft = std::max(orientedMarginLeft, content.x) + side;
-    layout.marginRight =
-        std::max(orientedMarginRight, renderer.getScreenWidth() - content.x - content.width) + side;
-    layout.marginBottom =
-        std::max(orientedMarginBottom, renderer.getScreenHeight() - content.y - content.height) +
-        (bottom ? bottom : side);
+    layout.marginRight = std::max(orientedMarginRight, renderer.getScreenWidth() - content.x - content.width) + side;
+    layout.marginBottom = std::max(orientedMarginBottom, renderer.getScreenHeight() - content.y - content.height) +
+                          (bottom ? bottom : side);
     layout.viewportWidth = renderer.getScreenWidth() - layout.marginLeft - layout.marginRight;
     layout.viewportHeight = renderer.getScreenHeight() - layout.marginTop - layout.marginBottom;
     return layout;
@@ -4539,8 +4554,8 @@ void EpubReaderActivity::renderStatusBar() const {
     snprintf(title, sizeof(title), "%s %s  %d/%d", tr(STR_FOOTNOTES), label, section ? section->currentPage + 1 : 0,
              section ? section->pageCount : 0);
     renderer.drawCenteredText(UI_10_FONT_ID, layout.marginTop - 30, title);
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_MENU), tr(STR_NOTE_PREV_PAGE_SHORT),
-                                              tr(STR_NOTE_NEXT_PAGE_SHORT));
+    const auto labels =
+        mappedInput.mapLabels(tr(STR_BACK), tr(STR_MENU), tr(STR_NOTE_PREV_PAGE_SHORT), tr(STR_NOTE_NEXT_PAGE_SHORT));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, /*equalWidths=*/true);
     return;
   }
@@ -4844,8 +4859,7 @@ void EpubReaderActivity::toggleCurrentBookmark() {
       section->currentPage >= section->pageCount)
     return;
   bookmarkStore.toggle(static_cast<uint16_t>(currentSpineIndex), static_cast<uint16_t>(section->currentPage),
-                       annotationAnchor(), isFullNoteView(),
-                       capturePageTextAnchor(*section, section->currentPage));
+                       annotationAnchor(), isFullNoteView(), capturePageTextAnchor(*section, section->currentPage));
   if (bookmarkStore.save()) {
     GLOBAL_BOOKMARKS.syncFromStore(bookmarkStore, sourceBookPath(*epub), epub->getCachePath(), epub->getTitle(), false);
   } else {
@@ -5057,7 +5071,8 @@ bool EpubReaderActivity::drawCurrentPageToBuffer(const std::string& filePath, Gf
   Section::BuildParams p;
   p.fontId = effectiveFontId;
   p.lineCompression = effectiveLineCompression;
-  p.extraParagraphSpacing = BookTextOverrides::value(currentBook.textOverrides.paragraphSpacing, SETTINGS.extraParagraphSpacing);
+  p.extraParagraphSpacing =
+      BookTextOverrides::value(currentBook.textOverrides.paragraphSpacing, SETTINGS.extraParagraphSpacing);
   p.paragraphAlignment = effectiveParagraphAlignment;
   p.viewportWidth = viewportWidth;
   p.viewportHeight = viewportHeight;
@@ -5514,11 +5529,10 @@ void EpubReaderActivity::openReaderMenu() {
       std::make_unique<EpubReaderMenuActivity>(
           renderer, mappedInput, epub->getTitle(), currentPage, totalPages, bookProgressPercent, SETTINGS.orientation,
           !currentPageFootnotes.empty(), bookEmbeddedStyleOverride, bookImageRenderingOverride, bookFontFamilyOverride,
-          bookSdFontFamilyOverride, bookFontSizeOverride, bookLineHeightPercentOverride,
-          bookBionicReadingOverride, bookGuideDotsOverride, bookParagraphAlignmentOverride,
-          bookTextAntiAliasingOverride, bookHyphenationOverride, bookFontSizeNormalizationOverride,
-          bookInlineFootnotePreviewsOverride, !bookmarkStore.isEmpty(), isCurrentPageStarred, hasPrintedPages,
-          !clippingStore.empty(), bookFontPointSizeOverride, bookTextOverrides),
+          bookSdFontFamilyOverride, bookFontSizeOverride, bookLineHeightPercentOverride, bookBionicReadingOverride,
+          bookGuideDotsOverride, bookParagraphAlignmentOverride, bookTextAntiAliasingOverride, bookHyphenationOverride,
+          bookFontSizeNormalizationOverride, bookInlineFootnotePreviewsOverride, !bookmarkStore.isEmpty(),
+          isCurrentPageStarred, hasPrintedPages, !clippingStore.empty(), bookFontPointSizeOverride, bookTextOverrides),
       [this](const ActivityResult& result) {
         const auto& menu = std::get<MenuResult>(result.data);
         applyBookReaderOverrides(

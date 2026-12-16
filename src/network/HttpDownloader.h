@@ -10,7 +10,8 @@
  * wolfSSL-backed SecureNet stack: https is verified against the curated
  * CrossPoint root set (TLS 1.3, verified-first with an insecure fallback for
  * browsing paths); plain http uses a WiFiClient passthrough (transport is
- * chosen from the URL scheme). Use fetchUrlVerified() for fail-closed transfers.
+ * chosen from the URL scheme). OTA release metadata, firmware-manifest.json
+ * and the firmware image use fetchUrlVerified() (fail-closed).
  */
 class HttpDownloader {
  public:
@@ -88,12 +89,20 @@ class HttpDownloader {
   /**
    * Streaming fetch that ALWAYS fails closed on TLS verification failure — it
    * never falls back to an unverified connection. Use for security-critical
-   * transfers (OTA firmware download) where an on-path attacker must not be able
-   * to force a downgrade by presenting a bad certificate.
+   * transfers (OTA release metadata, firmware-manifest.json and the firmware
+   * image) where an on-path attacker must not be able to force a downgrade by
+   * presenting a bad certificate. treatAbortAsSuccess keeps the early-abort
+   * semantics of fetchUrl(), but TLS/HTTP failures still fail.
+   *
+   * rangeStart resumes a transfer that died mid-body: the request carries
+   * "Range: bytes=<rangeStart>-" and a 206 response streams straight into the
+   * callback. A server that ignores the header answers 200, and the already
+   * received prefix is then discarded before the callback sees any byte, so the
+   * callback always continues exactly where the previous attempt stopped.
    */
   static bool fetchUrlVerified(const std::string& url, const DataCallback& onData, bool treatAbortAsSuccess = false,
                                const std::string& username = "", const std::string& password = "",
-                               VerifiedFetchStatus* status = nullptr);
+                               VerifiedFetchStatus* status = nullptr, size_t rangeStart = 0);
 
   /**
    * Download a file to the SD card with optional credentials.

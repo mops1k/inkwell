@@ -9,7 +9,13 @@
 // initially authored in PR #1810 by znelson and contributors.
 class ReleaseJsonParser {
  public:
-  ReleaseJsonParser();
+  static constexpr size_t kAssetNameMax = 80;
+
+  // When targetAsset is set, only the release asset with that exact file name
+  // may become the firmware. This lets OtaUpdater resolve the asset chosen by
+  // firmware-manifest.json applications[] instead of guessing from the release
+  // metadata's asset-name prefix/order.
+  explicit ReleaseJsonParser(const char* targetAsset = nullptr);
 
   ReleaseJsonParser(const ReleaseJsonParser&) = delete;
   ReleaseJsonParser& operator=(const ReleaseJsonParser&) = delete;
@@ -69,6 +75,10 @@ class ReleaseJsonParser {
   uint8_t depth;
   uint8_t assetDepth;
 
+  // Exact asset name selected by firmware-manifest.json, copied so the caller's
+  // string does not have to outlive the parser. Empty means use name preference.
+  char requestedAssetName[kAssetNameMax + 1];
+
   char tagName[32];
   char firmwareUrl[512];
   size_t firmwareSize;
@@ -91,7 +101,7 @@ class ReleaseJsonParser {
   char firmwareDigest[65];
   bool digestFound;
 
-  char currentAssetName[32];
+  char currentAssetName[kAssetNameMax + 1];
   char currentAssetUrl[512];
   bool topLevelArray;
   size_t currentAssetSize;

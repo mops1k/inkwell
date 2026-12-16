@@ -1,0 +1,74 @@
+--- hw/riscv/esp32c3.c
++++ hw/riscv/esp32c3.c
+@@ -10,6 +10,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
++#include "qemu/timer.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/qdev-properties-system.h"
+ #include "chardev/char.h"
+@@ -114,6 +115,13 @@
+      * ssi-sd peripheral and its card object are not created, so card init sees
+      * the same "no card" behaviour as the real board. */
+     bool no_sd_card;
++
++    /* XTEINK_SD_INSERT_MS=N delays attaching the -drive if=sd card object by N
++     * real milliseconds, modelling a card inserted after boot so the no-SD
++     * remount path can be exercised without restarting QEMU. */
++    QEMUTimer *sd_insert_timer;
++    BusState *sd_insert_bus;
++    DeviceState *sd_insert_card;
+ };
+ 
+ /* Fake register used by ESP-IDF application to determine whether the code is running on real hardware or on QEMU */
+@@ -131,6 +139,18 @@
+  * to the specific class we defined above: Esp32C3MachineState. */
+ OBJECT_DECLARE_SIMPLE_TYPE(Esp32C3MachineState, ESP32C3_MACHINE)
+ 
++static void esp32c3_insert_sd_card(void *opaque)
++{
++    Esp32C3MachineState *ms = ESP32C3_MACHINE(opaque);
++    DeviceState *card = ms->sd_insert_card;
++
++    ms->sd_insert_card = NULL;
++    qdev_realize_and_unref(card, ms->sd_insert_bus, &error_fatal);
++    timer_free(ms->sd_insert_timer);
++    ms->sd_insert_timer = NULL;
++}
++
++
+ /* Memory entries for ESP32-C3 */
+ enum MemoryRegions {
+     ESP32C3_MEMREGION_IROM,
+@@ -363,6 +383,8 @@
+         /* The card itself; -drive if=sd supplies the image, otherwise the card is
+          * present but empty, which is enough to get past card identification. */
+         dinfo = drive_get(IF_SD, 0, 0);
++        const char *insert_env = getenv("XTEINK_SD_INSERT_MS");
++        unsigned long insert_ms = insert_env && *insert_env ? strtoul(insert_env, NULL, 0) : 0;
+         /* SPI mode, not the native 4-bit protocol: ssi-sd speaks SPI, and only the
+          * SPI protocol table answers CMD0 with R1 = idle. With TYPE_SD_CARD the
+          * native protocol returns "no response" for CMD0, ssi-sd translates that
+@@ -372,8 +394,19 @@
+             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+                                     &error_fatal);
+         }
+-        qdev_realize_and_unref(card,
+-                               qdev_get_child_bus(sd, "sd-bus"), &error_fatal);
++        if (dinfo && insert_ms > 0) {
++            /* Keep the card object (and its drive attachment) alive but off the
++             * SD bus until the insertion timer fires. */
++            ms->sd_insert_card = card;
++            ms->sd_insert_bus = qdev_get_child_bus(sd, "sd-bus");
++            ms->sd_insert_timer = timer_new_ms(QEMU_CLOCK_REALTIME, esp32c3_insert_sd_card, ms);
++            timer_mod(ms->sd_insert_timer,
++                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + insert_ms);
++            info_report("[X3SD] card insertion scheduled after %lu ms", insert_ms);
++        } else {
++            qdev_realize_and_unref(card,
++                                   qdev_get_child_bus(sd, "sd-bus"), &error_fatal);
++        }
+     }
+ }
+ 

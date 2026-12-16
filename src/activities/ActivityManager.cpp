@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <HalClock.h>
+#include <HalFrontlight.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
 #include <Logging.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 
 #include "CrossPointState.h"
+#include "FrontlightPanelActivity.h"
 #include "OpdsServerStore.h"
 #include "SdCardFontGlobals.h"
 #include "UiFonts.h"
@@ -32,11 +34,19 @@
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsActivity.h"
 #include "shelf/ShelfActivity.h"
+#include "util/ButtonHintHitTest.h"
 #include "util/FullScreenMessageActivity.h"
+#include "util/TouchGestureMapping.h"
 
 #ifndef DEBUG_MEMORY_CONSUMPTION
 #define DEBUG_MEMORY_CONSUMPTION 0
 #endif
+
+// The loop task and the render task share the requestedUpdate/waitingTaskHandle
+// handshakes through critical sections. The ESP-IDF SMP port used by the X4 Pro's
+// ESP32-S3 asserts when handed a NULL mux (the single-core C3 port silently
+// ignored it), so all of them must use a real lock.
+static portMUX_TYPE activityManagerMux = portMUX_INITIALIZER_UNLOCKED;
 
 namespace {
 bool shouldUseDarkModeFor(Activity* activity) {
@@ -162,17 +172,212 @@ void ActivityManager::renderTaskLoop() {
     }
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
     TaskHandle_t waiter = nullptr;
-    taskENTER_CRITICAL(nullptr);
+    taskENTER_CRITICAL(&activityManagerMux);
     waiter = waitingTaskHandle;
     waitingTaskHandle = nullptr;
-    taskEXIT_CRITICAL(nullptr);
+    taskEXIT_CRITICAL(&activityManagerMux);
     if (waiter) {
       xTaskNotify(waiter, 1, eIncrement);
     }
   }
 }
 
+void ActivityManager::injectTouchFallback(const MappedInputManager::Button button) {
+  // Two delivery paths; each screen sees exactly the one it uses: a virtual
+  // logical press for direct mappedInput polling, and an activity-local ButtonEvent
+  // for ButtonEvent consumers. main.cpp ignores activityOnly events, and
+  // discardActivityOnlyEvents() drops any that no activity consumed, so a direct
+  // screen cannot accumulate them.
+  mappedInput.injectVirtualPress(button);
+  buttonEvents.pushEventFront(button, ButtonEventManager::PressType::Short, /*activityOnly=*/true);
+}
+
+void ActivityManager::handleTouchInput() {
+  if (!currentActivity) return;
+  HalGPIO::TouchEvent event;
+  while (pendingAction == PendingAction::None && mappedInput.popTouchEvent(event)) {
+    switch (event.type) {
+      case HalGPIO::TouchEvent::Type::HomeTap:
+        // Short Home: go home / leave the current screen, matching the physical
+        // global Home action.
+        goHome();
+        break;
+      case HalGPIO::TouchEvent::Type::HomeLong: {
+        if (!currentActivity->isReaderActivity()) {
+          if (SETTINGS.homeKeyLongAction == CrossPointSettings::HOME_LONG_HOME) goHome();
+          break;
+        }
+        switch (SETTINGS.homeKeyLongAction) {
+          case CrossPointSettings::HOME_LONG_READER_MENU:
+            dispatchButtonAction(CrossPointSettings::BTN_READER_MENU);
+            break;
+          case CrossPointSettings::HOME_LONG_BOOKMARK:
+            dispatchButtonAction(CrossPointSettings::BTN_OPEN_BOOKMARKS);
+            break;
+          case CrossPointSettings::HOME_LONG_DICTIONARY:
+            dispatchButtonAction(CrossPointSettings::BTN_DICTIONARY_LOOKUP);
+            break;
+          case CrossPointSettings::HOME_LONG_HOME:
+            goHome();
+            break;
+          default:
+            break;
+        }
+        break;
+      }
+      case HalGPIO::TouchEvent::Type::Tap: {
+        int x = 0;
+        int y = 0;
+        renderer.tapToLogical(event.x1, event.y1, x, y);
+        // On-screen button hints are touch targets too: tapping a capsule/side
+        // hint runs the same logical button action as pressing that button.
+        const auto hintAction = button_hint::Registry::getInstance().hit(x, y);
+        if (hintAction != button_hint::Action::None) {
+          switch (hintAction) {
+            case button_hint::Action::Back:
+              injectTouchFallback(MappedInputManager::Button::Back);
+              break;
+            case button_hint::Action::Confirm:
+              injectTouchFallback(MappedInputManager::Button::Confirm);
+              break;
+            case button_hint::Action::Left:
+              injectTouchFallback(MappedInputManager::Button::Left);
+              break;
+            case button_hint::Action::Right:
+              injectTouchFallback(MappedInputManager::Button::Right);
+              break;
+            case button_hint::Action::Up:
+              injectTouchFallback(MappedInputManager::Button::Up);
+              break;
+            case button_hint::Action::Down:
+              injectTouchFallback(MappedInputManager::Button::Down);
+              break;
+            case button_hint::Action::Home:
+              goHome();
+              break;
+            case button_hint::Action::None:
+              break;
+          }
+          break;
+        }
+        if (currentActivity->onTouchTap(x, y)) {
+          break;
+        }
+        if (currentActivity->hasReaderTouchZones()) {
+          const int width = renderer.getScreenWidth();
+          const bool tapTurnsPages = SETTINGS.touchPageTurn == CrossPointSettings::TOUCH_PAGE_TAP ||
+                                     SETTINGS.touchPageTurn == CrossPointSettings::TOUCH_PAGE_INVERTED_TAP;
+          const bool inverted = SETTINGS.touchPageTurn == CrossPointSettings::TOUCH_PAGE_INVERTED_TAP;
+          switch (TouchGestureMapping::readerTap(x, width, tapTurnsPages, inverted)) {
+            case TouchGestureMapping::ReaderTapAction::NextPage:
+              dispatchButtonAction(CrossPointSettings::BTN_PAGE_FORWARD);
+              break;
+            case TouchGestureMapping::ReaderTapAction::PreviousPage:
+              dispatchButtonAction(CrossPointSettings::BTN_PAGE_BACK);
+              break;
+            case TouchGestureMapping::ReaderTapAction::Menu:
+              dispatchButtonAction(CrossPointSettings::BTN_READER_MENU);
+              break;
+            case TouchGestureMapping::ReaderTapAction::None:
+              break;
+          }
+        } else {
+          // Screens without their own hit-testing: a tap means Confirm on the
+          // current selection, through whichever input model the screen uses.
+          injectTouchFallback(MappedInputManager::Button::Confirm);
+        }
+        break;
+      }
+      case HalGPIO::TouchEvent::Type::Hold: {
+        int x = 0;
+        int y = 0;
+        renderer.tapToLogical(event.x1, event.y1, x, y);
+        // Holding an on-screen hint capsule is the touch equivalent of holding
+        // that physical button: long Back opens the shelf filters, long Confirm
+        // opens the long-press menus on screens that consume ButtonEvents.
+        const auto hintAction = button_hint::Registry::getInstance().hit(x, y);
+        if (hintAction == button_hint::Action::Back) {
+          if (!currentActivity->onLongBack()) {
+            buttonEvents.pushEventFront(MappedInputManager::Button::Back, ButtonEventManager::PressType::Long,
+                                        /*activityOnly=*/true);
+          }
+          break;
+        }
+        if (hintAction == button_hint::Action::Confirm) {
+          buttonEvents.pushEventFront(MappedInputManager::Button::Confirm, ButtonEventManager::PressType::Long,
+                                      /*activityOnly=*/true);
+          break;
+        }
+        currentActivity->onTouchLongPress(x, y);
+        break;
+      }
+      case HalGPIO::TouchEvent::Type::Swipe: {
+        int xStart = 0;
+        int yStart = 0;
+        int xEnd = 0;
+        int yEnd = 0;
+        renderer.tapToLogical(event.x1, event.y1, xStart, yStart);
+        renderer.tapToLogical(event.x2, event.y2, xEnd, yEnd);
+        const int width = renderer.getScreenWidth();
+        const int height = renderer.getScreenHeight();
+        const int dx = xEnd - xStart;
+        const int dy = yEnd - yStart;
+        const auto globalAction = TouchGestureMapping::globalSwipe(
+            xStart, yStart, xEnd, yEnd, width, height, currentActivity->hasReaderTouchZones(), Frontlight.present());
+
+        if (globalAction == TouchGestureMapping::GlobalSwipeAction::Back) {
+          injectTouchFallback(MappedInputManager::Button::Back);
+          break;
+        }
+        if (globalAction == TouchGestureMapping::GlobalSwipeAction::Home) {
+          goHome();
+          break;
+        }
+        if (globalAction == TouchGestureMapping::GlobalSwipeAction::FrontlightPanel) {
+          if (currentActivity->getName() != "FrontlightPanel") {
+            pushActivity(std::make_unique<FrontlightPanelActivity>(renderer, mappedInput));
+          }
+          break;
+        }
+        if (globalAction == TouchGestureMapping::GlobalSwipeAction::ReaderMenu) {
+          dispatchButtonAction(CrossPointSettings::BTN_READER_MENU);
+          break;
+        }
+
+        // A screen can claim swipes it draws itself (e.g. the shelf grid).
+        if (currentActivity->onTouchSwipe(xStart, yStart, xEnd, yEnd)) {
+          break;
+        }
+
+        // Reader page swipes only in swipe mode; left = forward, right = back.
+        if (currentActivity->hasReaderTouchZones()) {
+          const auto pageSwipe =
+              TouchGestureMapping::readerSwipe(dx, dy, SETTINGS.touchPageTurn == CrossPointSettings::TOUCH_PAGE_SWIPE);
+          if (pageSwipe == TouchGestureMapping::ReaderSwipeAction::NextPage) {
+            dispatchButtonAction(CrossPointSettings::BTN_PAGE_FORWARD);
+          } else if (pageSwipe == TouchGestureMapping::ReaderSwipeAction::PreviousPage) {
+            dispatchButtonAction(CrossPointSettings::BTN_PAGE_BACK);
+          }
+        }
+        break;
+      }
+    }
+    if (pendingAction != PendingAction::None) {
+      break;
+    }
+    // Deliver at most one gesture per main-loop tick. A tap fallback is consumed by
+    // the activity's loop later in this same tick; handling the next queued gesture
+    // before that could start another transition first (e.g. tap opening the book
+    // card, then a queued Home tap). The queue keeps the rest for the next tick.
+    break;
+  }
+}
+
 void ActivityManager::loop() {
+  // Touch-generated virtual buttons have a one-tick lifetime: the frame that
+  // injected a press sees wasPressed(), the next main-loop tick sees the release.
+  mappedInput.advanceVirtualInput();
+
   // Drain leftover input after an activity transition so that the button press/release
   // used to leave one activity cannot bleed into the next.  We consume events until
   // every button is released and no press/release edges remain.
@@ -183,13 +388,23 @@ void ActivityManager::loop() {
         mappedInput.isPressed(MappedInputManager::Button::Left) ||
         mappedInput.isPressed(MappedInputManager::Button::Right) ||
         mappedInput.isPressed(MappedInputManager::Button::Up) ||
-        mappedInput.isPressed(MappedInputManager::Button::Down)) {
+        mappedInput.isPressed(MappedInputManager::Button::Down) || mappedInput.isTouching()) {
       // Still have pending input — skip the activity loop but continue with
       // the rest (pending-action processing, render flushing) so that
       // transitions and screen updates are not delayed.
     } else {
       drainInput = false;
+      // The tail of a swipe/tap still in progress during the drain must not reach
+      // the new screen even after the finger has lifted.
+      mappedInput.flushTouchEvents();
     }
+  }
+
+  // Route queued touch gestures before the activity loop so a hit-test action can
+  // start a transition without the outgoing screen also running this tick. A
+  // fallback click queued here is then consumed by the activity's own loop.
+  if (!drainInput && currentActivity && pendingAction == PendingAction::None) {
+    handleTouchInput();
   }
 
   // A requested transition (especially sleep) must not run one more reader tick:
@@ -333,9 +548,9 @@ void ActivityManager::loop() {
   }
 
   if (requestedUpdate) {
-    taskENTER_CRITICAL(nullptr);
+    taskENTER_CRITICAL(&activityManagerMux);
     requestedUpdate = false;
-    taskEXIT_CRITICAL(nullptr);
+    taskEXIT_CRITICAL(&activityManagerMux);
     // Using direct notification to signal the render task to update
     // Increment counter so multiple rapid calls won't be lost
     if (renderTaskHandle) {
@@ -353,6 +568,7 @@ void ActivityManager::exitActivity(const RenderLock& lock) {
 }
 
 void ActivityManager::replaceActivity(std::unique_ptr<Activity>&& newActivity) {
+  button_hint::Registry::getInstance().clearAll();
   // Note: no lock here, this is usually called by loop() and we may run into deadlock
   if (currentActivity) {
     // Defer launch if we're currently in an activity, to avoid deleting the current activity
@@ -530,6 +746,7 @@ void ActivityManager::resumeHomeFromQuickSleep(const HomeSleepState& state) {
 }
 
 void ActivityManager::pushActivity(std::unique_ptr<Activity>&& activity) {
+  button_hint::Registry::getInstance().clearAll();
   if (pendingActivity) {
     // Should never happen in practice
     LOG_ERR("ACT", "pendingActivity while pushActivity is not expected");
@@ -544,6 +761,7 @@ void ActivityManager::pushActivity(std::unique_ptr<Activity>&& activity) {
 }
 
 void ActivityManager::popActivity() {
+  button_hint::Registry::getInstance().clearAll();
   if (pendingActivity) {
     // Should never happen in practice
     LOG_ERR("ACT", "pendingActivity while popActivity is not expected");
@@ -592,9 +810,9 @@ void ActivityManager::requestUpdate(bool immediate) {
   } else {
     // Deferring the update until current loop is finished
     // This is to avoid multiple updates being requested in the same loop
-    taskENTER_CRITICAL(nullptr);
+    taskENTER_CRITICAL(&activityManagerMux);
     requestedUpdate = true;
-    taskEXIT_CRITICAL(nullptr);
+    taskEXIT_CRITICAL(&activityManagerMux);
   }
 }
 void ActivityManager::requestUpdateAndWait() {
@@ -603,7 +821,7 @@ void ActivityManager::requestUpdateAndWait() {
   }
 
   // Atomic section to perform checks
-  taskENTER_CRITICAL(nullptr);
+  taskENTER_CRITICAL(&activityManagerMux);
   auto currTaskHandler = xTaskGetCurrentTaskHandle();
   auto mutexHolder = xSemaphoreGetMutexHolder(renderingMutex);
   bool isRenderTask = (currTaskHandler == renderTaskHandle);
@@ -612,7 +830,7 @@ void ActivityManager::requestUpdateAndWait() {
   if (!alreadyWaiting && !isRenderTask && !holdingRenderLock) {
     waitingTaskHandle = currTaskHandler;
   }
-  taskEXIT_CRITICAL(nullptr);
+  taskEXIT_CRITICAL(&activityManagerMux);
 
   // Render task cannot call requestUpdateAndWait() or it will cause a deadlock
   assert(!isRenderTask && "Render task cannot call requestUpdateAndWait()");

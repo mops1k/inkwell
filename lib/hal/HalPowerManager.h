@@ -23,6 +23,9 @@ class HalPowerManager {
   bool isLowPower = false;
 
   bool _batteryUseI2C = false;
+  // X4 Pro (ESP32-S3): CW2017 gauge on the shared touch/RTC I2C bus. Kept
+  // separate from _batteryUseI2C, which is the X3 BQ27220 path.
+  bool _batteryUseGauge = false;
   std::atomic<uint16_t> _batteryCachedPercent{0};
   bool _batteryPolled = false;
   uint32_t _batteryLastPollMs = 0;
@@ -55,7 +58,7 @@ class HalPowerManager {
 
   void begin();
   void beginBatteryCalibration() {
-    if (!_batteryUseI2C) batteryCalibrationLog.begin();
+    if (!_batteryUseI2C && !_batteryUseGauge) batteryCalibrationLog.begin();
   }
   void pollBatteryPercentage();
   void loadGaugeCapacity();

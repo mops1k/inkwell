@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "BootHealth.h"
+#include "OtaValidate.h"
 
 // clang-format off
 // HttpDownloader.h pulls Arduino/SdFat, whose macros collide with lwip's
@@ -20,6 +21,7 @@
 #include "CrossPointSettings.h"
 #include "HttpDownloader.h"
 #include <bootloader_common.h>
+#include <esp_app_desc.h>
 #include <esp_flash_partitions.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
@@ -81,28 +83,35 @@ bool assetNameMatches(const char* url, const char* fileName) {
 // identify itself as an Inkwell build and carry the version the release claims.
 // The Arduino-ESP32 builds this project ships with an empty app descriptor
 // (verified on the 1.0.0 image), so an empty field is treated as "legacy, not
-// verifiable here" instead of failing every install — the SHA-256 from the
-// signed-release manifest is the binding check. Once the descriptor is
+// verifiable here" instead of failing every install — the SHA-256 from
+// firmware-manifest.json is the binding check. Once the descriptor is
 // populated at build time these comparisons tighten on their own.
-bool imageDescriptionMatches(const esp_partition_t* partition, const std::string& expectedVersion) {
+bool imageDescriptionMatches(const esp_partition_t* partition, std::string* detail) {
   esp_app_desc_t description{};
   const esp_err_t err = esp_ota_get_partition_description(partition, &description);
   if (err != ESP_OK) {
     LOG_ERR("OTA", "cannot read image description: %s", esp_err_to_name(err));
+    if (detail != nullptr) *detail = std::string("image description unreadable: ") + esp_err_to_name(err);
     return false;
   }
 
-  const bool hasProject = description.project_name[0] != '\0';
-  const bool hasVersion = description.version[0] != '\0';
-  LOG_INF("OTA", "image in update slot: project=%s version=%s", hasProject ? description.project_name : "<none>",
-          hasVersion ? description.version : "<none>");
+  // PlatformIO/Arduino stamps project_name with the toolchain's own name
+  // ("arduino-lib-builder") and version with a git hash, so neither equals our
+  // release identity. Integrity is already checked against the manifest-selected
+  // SHA-256 before this point; here we only confirm that the image belongs to the
+  // same project as the firmware running right now.
+  const esp_app_desc_t* running = esp_app_get_description();
+  const char* runningProject = (running != nullptr) ? running->project_name : "";
+  LOG_INF("OTA", "image in update slot: project=%s version=%s (running project=%s)",
+          description.project_name[0] != '\0' ? description.project_name : "<none>",
+          description.version[0] != '\0' ? description.version : "<none>",
+          runningProject[0] != '\0' ? runningProject : "<none>");
 
-  if (hasProject && strcasecmp(description.project_name, "Inkwell") != 0) {
-    LOG_ERR("OTA", "image belongs to another project: %s", description.project_name);
-    return false;
-  }
-  if (hasVersion && expectedVersion != description.version) {
-    LOG_ERR("OTA", "image version %s does not match release %s", description.version, expectedVersion.c_str());
+  if (!ota_validate::imageProjectMatches(description.project_name, runningProject)) {
+    LOG_ERR("OTA", "image belongs to another project: %s (running %s)", description.project_name, runningProject);
+    if (detail != nullptr) {
+      *detail = std::string("image project '") + description.project_name + "' != '" + runningProject + "'";
+    }
     return false;
   }
   return true;
@@ -112,6 +121,47 @@ void delayBeforeRetry(const char* operation, int attempt) {
   const unsigned long delayMs = otaInitialRetryDelayMs << static_cast<unsigned int>(attempt - 1);
   LOG_ERR("OTA", "%s failed on attempt %d/%d, retrying in %lu ms", operation, attempt, otaHttpMaxAttempts, delayMs);
   delay(delayMs);
+}
+
+// Stream one release-metadata document until `stop` sees the fields it needs.
+// The fetch is fail-closed on TLS verification (fetchUrlVerified), so metadata
+// cannot be supplied through an insecure fallback. The callback aborts early on
+// purpose; treatAbortAsSuccess turns that into a successful fetch. A too-large
+// body is tracked separately because that abort must still fail even though the
+// transport reports success.
+template <typename StopPredicate>
+OtaUpdater::OtaUpdaterError fetchReleaseMetadata(const char* url, ReleaseJsonParser& parser, StopPredicate&& stop) {
+  for (int attempt = 1; attempt <= otaHttpMaxAttempts; ++attempt) {
+    parser.reset();
+    size_t bytesSeen = 0;
+    bool tooLarge = false;
+    const bool ok = HttpDownloader::fetchUrlVerified(
+        url,
+        [&parser, &bytesSeen, &tooLarge, &stop](const uint8_t* data, size_t len) {
+          bytesSeen += len;
+          if (bytesSeen > releaseMetadataMaxBytes) {
+            tooLarge = true;
+            return false;
+          }
+          parser.feed(reinterpret_cast<const char*>(data), len);
+          return !stop(parser);
+        },
+        /*treatAbortAsSuccess=*/true);
+    if (tooLarge) {
+      LOG_ERR("OTA", "Release metadata too large after %zu bytes", bytesSeen);
+      return OtaUpdater::METADATA_TOO_LARGE_ERROR;
+    }
+    if (!ok) {
+      LOG_ERR("OTA", "Release metadata stream failed on attempt %d/%d", attempt, otaHttpMaxAttempts);
+      if (attempt < otaHttpMaxAttempts) {
+        delayBeforeRetry("Release metadata stream", attempt);
+        continue;
+      }
+      return OtaUpdater::HTTP_ERROR;
+    }
+    return OtaUpdater::OK;
+  }
+  return OtaUpdater::HTTP_ERROR;
 }
 
 struct WifiPowerSaveGuard {
@@ -125,6 +175,8 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
   updateAvailable = false;
   latestVersion.clear();
   otaUrl.clear();
+  expectedSha256.clear();
+  expectedFileName.clear();
   downloadErrorDetails.clear();
   otaSize = 0;
   processedSize = 0;
@@ -137,122 +189,130 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
   // This mirrors installUpdate() and reduces intermittent TLS read stalls.
   WifiPowerSaveGuard wifiPowerSaveGuard;
 
-  // Use one streaming parser path for both stable and beta update checks to
-  // avoid holding full GitHub release JSON in memory.
+  // The release metadata is streamed: first only until the tag and the manifest
+  // URL are known. Full GitHub release JSON never resides in RAM.
   // Adapted from crosspoint-reader/crosspoint-reader (MIT),
   // PR #1810 by znelson and contributors.
   if (!haveHeapForTls("Release metadata")) {
     return LOW_MEMORY;
   }
   LOG_DBG("OTA", "Checking for %s update at %s", SETTINGS.includeBetaUpdates ? "beta" : "stable", releaseApiUrl);
-  for (int attempt = 1; attempt <= otaHttpMaxAttempts; ++attempt) {
+
+  char manifestUrl[512] = {};
+  {
     ReleaseJsonParser releaseParser;
-    size_t bytesSeen = 0;
-    const bool ok = HttpDownloader::fetchUrl(
-        releaseApiUrl,
-        [&releaseParser, &bytesSeen](const uint8_t* data, size_t len) {
-          bytesSeen += len;
-          if (bytesSeen > releaseMetadataMaxBytes) {
-            return false;
-          }
-          releaseParser.feed(reinterpret_cast<const char*>(data), len);
-          // For OTA metadata we need tag_name, the firmware asset and whatever
-          // verifies it — the asset digest, or the manifest asset to fetch next.
-          // Stop early once those are known to avoid fragile tail reads.
-          if (releaseParser.foundTag() && releaseParser.foundFirmware() &&
-              (releaseParser.foundDigest() || releaseParser.foundManifest())) {
-            return false;
-          }
-          return true;
-        },
-        true);
-
-    if (!ok) {
-      if (bytesSeen > releaseMetadataMaxBytes) {
-        LOG_ERR("OTA", "Release metadata too large after %zu bytes", bytesSeen);
-        return METADATA_TOO_LARGE_ERROR;
-      }
-
-      LOG_ERR("OTA", "Release metadata stream failed on attempt %d/%d", attempt, otaHttpMaxAttempts);
-      if (attempt < otaHttpMaxAttempts) {
-        delayBeforeRetry("Release metadata stream", attempt);
-        continue;
-      }
-      return HTTP_ERROR;
+    const OtaUpdaterError releaseError = fetchReleaseMetadata(
+        releaseApiUrl, releaseParser,
+        [](const ReleaseJsonParser& parser) { return parser.foundTag() && parser.foundManifest(); });
+    if (releaseError != OK) {
+      return releaseError;
     }
-
     if (!releaseParser.foundTag()) {
       LOG_ERR("OTA", "No tag_name found in release metadata");
       return JSON_PARSE_ERROR;
     }
-
-    if (!releaseParser.foundFirmware()) {
-      LOG_ERR("OTA", "No firmware asset in release metadata (inkwell-<version>.bin or firmware.bin)");
-      return NO_UPDATE;
+    if (!releaseParser.foundManifest()) {
+      LOG_ERR("OTA", "Release has no firmware-manifest.json; refusing to install");
+      return MANIFEST_MISSING;
     }
-
     latestVersion = releaseParser.getTagName();
-    otaUrl = releaseParser.getFirmwareUrl();
-    otaSize = releaseParser.getFirmwareSize();
-    totalSize = otaSize;
-
-    // Verification source, in order of preference:
-    //   1. the asset digest GitHub reports next to the asset in the same release
-    //      metadata — no extra HTTPS request, which is the cheapest option on a
-    //      board that already runs tight during TLS;
-    //   2. firmware-manifest.json, which additionally names the asset per board.
-    // Without either, the release is not installed (fail closed).
-    if (releaseParser.foundDigest()) {
-      expectedSha256 = releaseParser.getFirmwareDigest();
-      expectedFileName.clear();
-      LOG_DBG("OTA", "Verifying with the release asset digest (%s)", expectedSha256.c_str());
-    } else {
-      if (!releaseParser.foundManifest()) {
-        LOG_ERR("OTA", "Release has neither an asset digest nor firmware-manifest.json");
-        return MANIFEST_MISSING;
-      }
-      if (!haveHeapForTls("firmware-manifest.json")) {
-        return LOW_MEMORY;
-      }
-      const char* board = gpio.deviceIsX3() ? "X3" : "X4";
-      const char* supportedBoards[] = {board};
-      FirmwareManifestParser manifestParser(supportedBoards, 1);
-      const bool manifestOk = HttpDownloader::fetchUrl(
-          releaseParser.getManifestUrl(),
-          [&manifestParser](const uint8_t* data, size_t len) {
-            manifestParser.feed(reinterpret_cast<const char*>(data), len);
-            return true;
-          },
-          /*verifyTls=*/true);
-      if (!manifestOk) {
-        LOG_ERR("OTA", "firmware-manifest.json download failed");
-        return HTTP_ERROR;
-      }
-      if (!manifestParser.hasSelected()) {
-        LOG_ERR("OTA", "firmware-manifest.json has no application for %s", board);
-        return MANIFEST_INVALID;
-      }
-      expectedSha256 = manifestParser.selectedSha256();
-      expectedFileName = manifestParser.selectedFile();
-      if (!assetNameMatches(otaUrl.c_str(), expectedFileName.c_str())) {
-        LOG_ERR("OTA", "manifest names %s but the release asset is %s", expectedFileName.c_str(),
-                pathBasename(otaUrl.c_str()));
-        return MANIFEST_INVALID;
-      }
-      if (otaSize != 0 && manifestParser.selectedBytes() != 0 && otaSize != manifestParser.selectedBytes()) {
-        LOG_ERR("OTA", "manifest size %zu does not match asset size %zu", manifestParser.selectedBytes(), otaSize);
-        return MANIFEST_INVALID;
-      }
+    snprintf(manifestUrl, sizeof(manifestUrl), "%s", releaseParser.getManifestUrl());
+    if (manifestUrl[0] == '\0') {
+      LOG_ERR("OTA", "firmware-manifest.json has an empty download URL");
+      return MANIFEST_INVALID;
     }
-
-    updateAvailable = true;
-
-    logStackMargin("Update check");
-    LOG_DBG("OTA", "Found %s update: %s", SETTINGS.includeBetaUpdates ? "beta" : "stable", latestVersion.c_str());
-    return OK;
   }
 
-  return HTTP_ERROR;
+  // Select the application for our board BEFORE using any digest. The manifest
+  // is mandatory: a release-level digest is not a board selector and must never
+  // decide which MCU image is downloaded.
+  const char* board = ota_validate::boardToken(gpio.deviceIsX3(), gpio.deviceIsX4(), gpio.deviceIsX4Pro());
+  if (board[0] == '\0') {
+    LOG_ERR("OTA", "Cannot determine board token for OTA");
+    return MANIFEST_INVALID;
+  }
+  if (!haveHeapForTls("firmware-manifest.json")) {
+    return LOW_MEMORY;
+  }
+
+  std::string manifestFile;
+  std::string manifestSha;
+  size_t manifestBytes = 0;
+  {
+    const char* supportedBoards[] = {board};
+    FirmwareManifestParser manifestParser(supportedBoards, 1);
+    // Fail closed on TLS verification here too: without the manifest, the
+    // selected hash and asset name have no trusted source.
+    const bool manifestOk = HttpDownloader::fetchUrlVerified(
+        manifestUrl,
+        [&manifestParser](const uint8_t* data, size_t len) {
+          manifestParser.feed(reinterpret_cast<const char*>(data), len);
+          return true;
+        },
+        /*treatAbortAsSuccess=*/true);
+    if (!manifestOk) {
+      LOG_ERR("OTA", "firmware-manifest.json download failed");
+      return HTTP_ERROR;
+    }
+    if (!manifestParser.hasSelected()) {
+      LOG_ERR("OTA", "firmware-manifest.json has no application for %s", board);
+      return MANIFEST_INVALID;
+    }
+    manifestFile = manifestParser.selectedFile();
+    manifestSha = manifestParser.selectedSha256();
+    manifestBytes = manifestParser.selectedBytes();
+  }
+  expectedSha256 = manifestSha;
+  expectedFileName = manifestFile;
+  LOG_DBG("OTA", "Manifest selects %s for %s", expectedFileName.c_str(), board);
+
+  // The manifest names the file but not its URL. Re-scan the release metadata
+  // for exactly that asset (and only that asset), then compare the selected
+  // asset's optional GitHub digest with the manifest hash as a consistency
+  // check. The manifest hash remains the value verified while streaming.
+  {
+    ReleaseJsonParser assetParser(expectedFileName.c_str());
+    const OtaUpdaterError assetError = fetchReleaseMetadata(
+        releaseApiUrl, assetParser,
+        [](const ReleaseJsonParser& parser) { return parser.foundTag() && parser.foundFirmware(); });
+    if (assetError != OK) {
+      return assetError;
+    }
+    if (!assetParser.foundFirmware()) {
+      LOG_ERR("OTA", "Release has no asset named %s from firmware-manifest.json", expectedFileName.c_str());
+      return MANIFEST_INVALID;
+    }
+    if (strcmp(assetParser.getTagName(), latestVersion.c_str()) != 0) {
+      LOG_ERR("OTA", "Release changed while selecting asset for %s", expectedFileName.c_str());
+      return MANIFEST_INVALID;
+    }
+    if (!assetNameMatches(assetParser.getFirmwareUrl(), expectedFileName.c_str())) {
+      LOG_ERR("OTA", "Selected asset URL %s does not end in %s", assetParser.getFirmwareUrl(),
+              expectedFileName.c_str());
+      return MANIFEST_INVALID;
+    }
+
+    const size_t assetBytes = assetParser.getFirmwareSize();
+    if (manifestBytes != 0 && assetBytes != 0 && manifestBytes != assetBytes) {
+      LOG_ERR("OTA", "Manifest size %zu does not match release asset size %zu for %s", manifestBytes, assetBytes,
+              expectedFileName.c_str());
+      return MANIFEST_INVALID;
+    }
+    if (assetParser.foundDigest() &&
+        !firmware_manifest::sha256HexEquals(assetParser.getFirmwareDigest(), expectedSha256.c_str())) {
+      LOG_ERR("OTA", "Release asset digest for %s does not match firmware-manifest.json", expectedFileName.c_str());
+      return MANIFEST_INVALID;
+    }
+
+    otaUrl = assetParser.getFirmwareUrl();
+    otaSize = manifestBytes != 0 ? manifestBytes : assetBytes;
+    totalSize = otaSize;
+  }
+
+  updateAvailable = true;
+  logStackMargin("Update check");
+  LOG_DBG("OTA", "Found %s update: %s", SETTINGS.includeBetaUpdates ? "beta" : "stable", latestVersion.c_str());
+  return OK;
 }
 
 bool OtaUpdater::isUpdateNewer() const {
@@ -492,30 +552,53 @@ OtaUpdater::OtaUpdaterError OtaUpdater::performInstallUpdateStep() {
   wc_Sha256 sha256;
   wc_InitSha256(&sha256);
 
-  // Verify-only (fail closed): a MITM must not be able to downgrade the firmware
-  // download to an unverified connection by presenting a bad cert.
-  const bool fetchOk = HttpDownloader::fetchUrlVerified(
-      otaUrl,
-      [&](const uint8_t* data, size_t len) -> bool {
-        if (cancelRequested) {
-          userCancelled = true;
-          return false;
-        }
-        if (esp_ota_write(handle, data, len) != ESP_OK) {
-          writeOk = false;
-          return false;  // abort
-        }
-        wc_Sha256Update(&sha256, data, static_cast<word32>(len));
-        processedSize += len;
-        render = true;
-        // Let the host redraw progress and poll for Back; abort if it returns false.
-        if (installProgressCb && !installProgressCb(processedSize, totalSize)) {
-          userCancelled = true;
-          return false;
-        }
-        return true;
-      },
-      /*treatAbortAsSuccess=*/false, "", "", &downloadStatus);
+  // A 4.9 MB image over Wi-Fi regularly loses its TLS session near the end, so a
+  // dropped connection resumes with a Range request instead of throwing away the
+  // bytes already written to the slot. The SHA-256 state and the OTA write offset
+  // both continue across attempts; the length and digest checks below still gate
+  // activation, so a resumed transfer is exactly as strict as a single-shot one.
+  bool fetchOk = false;
+  int attemptsUsed = 0;
+  for (int attempt = 1; attempt <= ota_validate::kMaxInstallAttempts; ++attempt) {
+    const size_t offsetBeforeAttempt = processedSize;
+    attemptsUsed = attempt;
+    LOG_INF("OTA", "Install attempt %d/%d from %zu of %zu B", attempt, ota_validate::kMaxInstallAttempts, processedSize,
+            totalSize);
+    // Verify-only (fail closed): a MITM must not be able to downgrade the firmware
+    // download to an unverified connection by presenting a bad cert.
+    fetchOk = HttpDownloader::fetchUrlVerified(
+        otaUrl,
+        [&](const uint8_t* data, size_t len) -> bool {
+          if (cancelRequested) {
+            userCancelled = true;
+            return false;
+          }
+          if (esp_ota_write(handle, data, len) != ESP_OK) {
+            writeOk = false;
+            return false;  // abort
+          }
+          wc_Sha256Update(&sha256, data, static_cast<word32>(len));
+          processedSize += len;
+          render = true;
+          // Let the host redraw progress and poll for Back; abort if it returns false.
+          if (installProgressCb && !installProgressCb(processedSize, totalSize)) {
+            userCancelled = true;
+            return false;
+          }
+          return true;
+        },
+        /*treatAbortAsSuccess=*/false, "", "", &downloadStatus, processedSize);
+    if (fetchOk) {
+      break;
+    }
+    if (!ota_validate::shouldResumeInstall(userCancelled || cancelRequested, writeOk, processedSize, totalSize,
+                                           offsetBeforeAttempt, attempt, ota_validate::kMaxInstallAttempts)) {
+      break;
+    }
+    LOG_INF("OTA", "Install attempt %d stalled at %zu B (rc=%d, HTTP %d); resuming", attempt, processedSize,
+            downloadStatus.result, downloadStatus.responseStatus);
+    delay(otaInitialRetryDelayMs << static_cast<unsigned int>(attempt - 1));
+  }
 
   esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
   installDone = true;
@@ -534,8 +617,8 @@ OtaUpdater::OtaUpdaterError OtaUpdater::performInstallUpdateStep() {
   }
   if (!fetchOk) {
     char details[84];
-    snprintf(details, sizeof(details), "HTTP %d / %d | TLS %d | %zu B", downloadStatus.result,
-             downloadStatus.responseStatus, downloadStatus.tlsError, processedSize);
+    snprintf(details, sizeof(details), "HTTP %d / %d | TLS %d | %zu B | try %d", downloadStatus.result,
+             downloadStatus.responseStatus, downloadStatus.tlsError, processedSize, attemptsUsed);
     downloadErrorDetails = details;
     LOG_ERR("OTA", "firmware download failed");
     cleanupUpdate();
@@ -558,6 +641,9 @@ OtaUpdater::OtaUpdaterError OtaUpdater::performInstallUpdateStep() {
   // The digest proves what was written; the length check catches a truncated
   // transfer that still hashed consistently (an upstream proxy closing early).
   if (totalSize != 0 && processedSize != totalSize) {
+    char details[64];
+    snprintf(details, sizeof(details), "Image %zu B, asset %zu B", processedSize, totalSize);
+    downloadErrorDetails = details;
     LOG_ERR("OTA", "image is %zu B, release asset is %zu B", processedSize, totalSize);
     cleanupUpdate();
     installResult = VALIDATE_FAILED;
@@ -582,14 +668,17 @@ OtaUpdater::OtaUpdaterError OtaUpdater::performInstallUpdateStep() {
   }
 
   // The image is written and structurally validated; before it can become
-  // bootable, confirm it identifies itself as this project at this version.
+  // bootable, confirm it belongs to this project (see imageDescriptionMatches:
+  // the descriptor carries the toolchain's identity, never the release version).
   const esp_partition_t* updatePartition = esp_ota_get_next_update_partition(nullptr);
   if (updatePartition == nullptr) {
     LOG_ERR("OTA", "no next OTA partition after install");
     installResult = INTERNAL_UPDATE_ERROR;
     return installResult;
   }
-  if (!imageDescriptionMatches(updatePartition, latestVersion)) {
+  std::string descriptionDetail;
+  if (!imageDescriptionMatches(updatePartition, &descriptionDetail)) {
+    if (!descriptionDetail.empty()) downloadErrorDetails = descriptionDetail;
     installResult = VALIDATE_FAILED;
     return installResult;
   }

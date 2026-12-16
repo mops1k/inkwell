@@ -32,6 +32,9 @@ class ShelfActivity final : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool onTouchTap(int x, int y) override;
+  bool onTouchLongPress(int x, int y) override;
+  bool onTouchSwipe(int xStart, int yStart, int xEnd, int yEnd) override;
 
   // State the quick-sleep path preserves across deep sleep: the shelf is the home
   // screen now, so it takes over what HomeActivity used to hand to the sleep
@@ -64,6 +67,9 @@ class ShelfActivity final : public Activity {
   };
 
   void rebuildIndex();
+  // Explicit "Refresh library" entry point: tries to mount a card that was
+  // absent at boot, then rescans. Never leaves the shelf stuck on Scanning.
+  void startRescan();
   // Books per page for the current presentation. One entry point: navigation,
   // page building and the footer all ask this instead of guessing the mode.
   int pageCapacity() const;
@@ -86,6 +92,7 @@ class ShelfActivity final : public Activity {
   void openBookCard();
   void runBookAction(BookAction action);
   void openFilters();
+  void openSortPicker();
   void openFilterValues(shelf::FilterField field);
   void openHiddenBooks();
   void setHidden(const std::string& path, bool hidden);
@@ -107,6 +114,11 @@ class ShelfActivity final : public Activity {
   void saveState();
 
   const shelf::ShelfBook* selectedBook() const;
+  // Touch hit-testing helpers, in logical screen coordinates. Return a cell/row
+  // index within the visible page, an absolute overlay item index, or -1.
+  int shelfCellAt(int x, int y) const;
+  int shelfChipAt(int x, int y) const;
+  int shelfOverlayItemAt(int x, int y) const;
 
   // Reading progress lives in the stats store; it is loaded for the duration of
   // each rebuild/lookup (see refreshPage/applyQuery) rather than pinned for the
@@ -155,6 +167,10 @@ class ShelfActivity final : public Activity {
   std::vector<shelf::SortStat> stats_;
   std::vector<MenuAction> menuActions_;
   std::vector<std::string> menuLabels_;
+  // Tap target for the "Filters" label in the top-right header subtitle.
+  Rect filterTapRect_;
+  // Tap target for the "Books: N, Sort By: ..." text in the footer.
+  Rect sortTapRect_;
   // Hidden books survive rescans: paths live in the saved view state, the index
   // entry stays (so unhiding needs no rescan).
   std::vector<std::string> hiddenPaths_;

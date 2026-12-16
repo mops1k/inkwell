@@ -137,6 +137,18 @@ TEST(LibraryQuery, CountsBooksBehindEachValue) {
   }
 }
 
+TEST(LibraryQuery, CountVisibleIgnoresActiveFilter) {
+  const shelf::ShelfIndex index = makeIndex();
+  shelf::LibraryQuery query;
+  query.filter = {shelf::FilterField::Author, "Толстой"};
+  EXPECT_EQ(static_cast<int>(index.books.size()), query.countVisible(index));
+  EXPECT_EQ(static_cast<int>(index.books.size()), query.countWith(index, shelf::FilterField::ReadingStatus));
+
+  shelf::LibraryQuery hiding;
+  hiding.hiddenPaths = {"/books/a.epub"};
+  EXPECT_EQ(static_cast<int>(index.books.size()) - 1, hiding.countVisible(index));
+}
+
 TEST(LibraryQuery, SortsByLastOpened) {
   const shelf::ShelfIndex index = makeIndex();
   std::vector<uint16_t> out;

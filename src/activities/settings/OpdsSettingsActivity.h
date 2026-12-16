@@ -21,8 +21,23 @@ class OpdsSettingsActivity final : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool onTouchTap(int x, int y) override;
 
  private:
+  // Geometry captured from the last render, so a tap resolves against the
+  // page window the theme actually drew.
+  struct ListHitGeometry {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int rowHeight = 0;
+    int itemCount = 0;
+    int selectedIndex = 0;
+    bool valid = false;
+  };
+  ListHitGeometry listHitGeometry_;
+
   ButtonNavigator buttonNavigator;
 
   int selectedIndex = 0;

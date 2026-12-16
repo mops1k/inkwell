@@ -63,7 +63,7 @@ class HalGPIO {
   std::atomic<uint8_t> x3PowerSnapshot_{0};
 
  public:
-  enum class DeviceType : uint8_t { X4, X3 };
+  enum class DeviceType : uint8_t { X4, X3, X4Pro };
 
   // A single debounced button transition captured by the background sampler.
   // `button` is a raw BTN_* index; `pressed` is true for a press edge, false for
@@ -74,6 +74,23 @@ class HalGPIO {
     uint8_t button = 0;
     bool pressed = false;
     uint32_t timeMs = 0;
+  };
+
+  // A touch gesture captured by the background sampler. The InputManager owns the
+  // touch state machine and only exposes one-shot flags for the update() that saw
+  // the gesture; keeping a queue here lets a gesture survive until the loop task is
+  // free (the e-ink render can block the loop for far longer than a tap). Touch
+  // coordinates stay in the panel's native normalized frame (same frame as
+  // InputManager::wasTouchTap/wasSwipe); consumers map them to logical screen
+  // coordinates with the current GfxRenderer orientation.
+  struct TouchEvent {
+    enum class Type : uint8_t { Tap, Swipe, Hold, HomeTap, HomeLong };
+    Type type = Type::Tap;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float x2 = 0.0f;
+    float y2 = 0.0f;
+    uint32_t heldMs = 0;
   };
 
  private:
@@ -100,13 +117,36 @@ class HalGPIO {
   int edgeHead_ = 0;
   int edgeTail_ = 0;
 
+#if FREEINK_DEVICE_X4PRO
+  // Touch gesture queue, sampler→loop, guarded by inputMux_. The X4 Pro is the
+  // only touch target in this firmware; keeping the queue compiled out on the C3
+  // avoids spending its tight RAM on an input path that cannot occur there.
+  static constexpr int TOUCH_BUF = 8;
+  TouchEvent touchBuf_[TOUCH_BUF] = {};
+  int touchHead_ = 0;
+  int touchTail_ = 0;
+  bool accumTouchActivity_ = false;
+  bool liveTouchDown_ = false;
+  // Sampler-side edge policy for a single contact. Once a hold has fired, the
+  // contact's eventual release must not also become a tap/swipe (and a transition
+  // flush must not let the remaining contact bleed into the next screen).
+  bool touchSuppress_ = false;
+  bool touchHoldFired_ = false;
+  static constexpr unsigned long TOUCH_HOLD_MS = 600;
+#endif
+
   // Loop-side snapshot refreshed by update(); only the loop task reads/writes these.
   uint8_t snapState_ = 0;
   uint8_t snapPressed_ = 0;
   uint8_t snapReleased_ = 0;
+  bool snapTouchDown_ = false;
+  bool snapTouchActivity_ = false;
 
   void sampleOnce();
   void pushEdgeLocked(uint8_t button, bool pressed, uint32_t timeMs);
+#if FREEINK_DEVICE_X4PRO
+  void pushTouchEventLocked(const TouchEvent& event);
+#endif
   static void samplerTask(void* arg);
 
  public:
@@ -115,6 +155,7 @@ class HalGPIO {
   // Inline device type helpers for cleaner downstream checks
   inline bool deviceIsX3() const { return _deviceType == DeviceType::X3; }
   inline bool deviceIsX4() const { return _deviceType == DeviceType::X4; }
+  inline bool deviceIsX4Pro() const { return _deviceType == DeviceType::X4Pro; }
 
   // Start button GPIO and setup SPI for screen and SD card
   void begin();
@@ -156,6 +197,20 @@ class HalGPIO {
   // Drop all queued edges and pending accumulated press/release bits. Called on
   // activity transitions so stale input does not bleed across screens.
   void flushButtonEdges();
+
+  // Touch input. All of these are inert on boards without a touch controller.
+  bool hasTouch() const;
+  // True while a finger is currently down on the touch panel.
+  bool isTouching() const;
+  // True once per main-loop update when a touch press/release or the capacitive
+  // Home key occurred since the previous update. Used to reset idle timers.
+  bool wasTouchActivity() const;
+  // Pop the oldest queued touch gesture. Returns false when the queue is empty.
+  // Home-key taps/longs are queued through the same path as touch gestures.
+  bool popTouchEvent(TouchEvent& out);
+  // Drop queued touch gestures and suppress the remaining contact (if any) until
+  // its release. Called on activity transitions and when input drain completes.
+  void flushTouchEvents();
 
   // Minimum free stack (bytes) the sampler task has ever had, for right-sizing its
   // stack allocation. 0 when the sampler is not running.

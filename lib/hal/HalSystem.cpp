@@ -16,7 +16,7 @@
 
 RTC_NOINIT_ATTR char panicMessage[256];
 RTC_NOINIT_ATTR HalSystem::StackFrame panicStack[MAX_PANIC_STACK_DEPTH];
-RTC_NOINIT_ATTR uint32_t panicRegisters[5];  // MEPC, RA, SP, MCAUSE, MTVAL
+RTC_NOINIT_ATTR uint32_t panicRegisters[5];  // PC/MEPC, RA/A0, SP/A1, cause, fault address
 RTC_NOINIT_ATTR uint32_t panicRegistersMagic;
 constexpr uint32_t PANIC_REGISTERS_MAGIC = 0x50465231;
 
@@ -44,13 +44,23 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
     __real_panic_print_backtrace(frame, core);
     return;
   }
-  const auto* registers = static_cast<const RvExcFrame*>(frame);
   panicRegistersMagic = 0;
+#if defined(__riscv)
+  const auto* registers = static_cast<const RvExcFrame*>(frame);
   panicRegisters[0] = static_cast<uint32_t>(registers->mepc);
   panicRegisters[1] = static_cast<uint32_t>(registers->ra);
   panicRegisters[2] = static_cast<uint32_t>(registers->sp);
   panicRegisters[3] = static_cast<uint32_t>(registers->mcause);
   panicRegisters[4] = static_cast<uint32_t>(registers->mtval);
+#else
+  // Xtensa (ESP32-S3 / ESP32): the panic backtrace wrapper receives XtExcFrame.
+  const auto* registers = static_cast<const XtExcFrame*>(frame);
+  panicRegisters[0] = static_cast<uint32_t>(registers->pc);
+  panicRegisters[1] = static_cast<uint32_t>(registers->a0);
+  panicRegisters[2] = static_cast<uint32_t>(registers->a1);
+  panicRegisters[3] = static_cast<uint32_t>(registers->exccause);
+  panicRegisters[4] = static_cast<uint32_t>(registers->excvaddr);
+#endif
   panicRegistersMagic = PANIC_REGISTERS_MAGIC;
 
   // Stack-pointer alignment is checked only for the original SP. A line's
@@ -127,11 +137,19 @@ std::string getPanicInfo(bool full) {
     info += "\n\nPanic reason: " + std::string(panicMessage[0] ? panicMessage : "not captured; see reset reason/registers");
     if (panicRegistersMagic == PANIC_REGISTERS_MAGIC) {
       char registers[160];
+#if defined(__riscv)
       snprintf(registers, sizeof(registers),
                "\nMEPC=0x%08lX RA=0x%08lX SP=0x%08lX MCAUSE=0x%08lX MTVAL=0x%08lX\n",
                static_cast<unsigned long>(panicRegisters[0]), static_cast<unsigned long>(panicRegisters[1]),
                static_cast<unsigned long>(panicRegisters[2]), static_cast<unsigned long>(panicRegisters[3]),
                static_cast<unsigned long>(panicRegisters[4]));
+#else
+      snprintf(registers, sizeof(registers),
+               "\nPC=0x%08lX A0=0x%08lX A1=0x%08lX EXCCAUSE=0x%08lX EXCVADDR=0x%08lX\n",
+               static_cast<unsigned long>(panicRegisters[0]), static_cast<unsigned long>(panicRegisters[1]),
+               static_cast<unsigned long>(panicRegisters[2]), static_cast<unsigned long>(panicRegisters[3]),
+               static_cast<unsigned long>(panicRegisters[4]));
+#endif
       info += registers;
     }
     info += "\n\nLast logs:\n" + getLastLogs();

@@ -44,6 +44,12 @@ class ButtonEventManager {
   struct ButtonEvent {
     Button button;
     PressType type;
+    // Synthetic events delivered only to the current activity's ButtonEvent
+    // consumer (touch fallback). main.cpp must not treat them as globally
+    // configured button actions; see discardActivityOnlyEvents().
+    // No default member initializer: ButtonEvent stays a plain aggregate. Brace
+    // initializers must spell out activityOnly (ordinary events pass false).
+    bool activityOnly;
   };
 
   // Timing constants (milliseconds)
@@ -80,8 +86,13 @@ class ButtonEventManager {
   }
 
   // Preserve a default event for activity processing after main loop dispatch.
-  // This is used when the configured action is BTN_DEFAULT.
-  void pushEventFront(Button button, PressType type);
+  // This is used when the configured action is BTN_DEFAULT. activityOnly marks a
+  // synthetic activity-local event (touch fallback) that the main global dispatch
+  // must ignore even if the activity did not consume it this tick.
+  void pushEventFront(Button button, PressType type, bool activityOnly = false);
+  // Drop activity-only events that no activity consumed. Called before the next
+  // global dispatch so a direct-mappedInput screen cannot make them pile up.
+  void discardActivityOnlyEvents();
 
   // Returns true while a button's first release is waiting for the
   // double-click decision window to expire (i.e. a Short is pending).

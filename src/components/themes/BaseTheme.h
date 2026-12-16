@@ -168,8 +168,10 @@ class BaseTheme {
                           const char* subtitle = nullptr) const;
   virtual void drawSubHeader(const GfxRenderer& renderer, Rect rect, const char* label,
                              const char* rightLabel = nullptr) const;
+  // When cellRects is non-null it is resized to tabs.size() and, for full-width tab bars,
+  // receives the tappable cell rectangle of each tab. Zero-width/clipped tabs stay empty.
   virtual void drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs, bool selected,
-                          bool fullWidth = false) const;
+                          bool fullWidth = false, std::vector<Rect>* cellRects = nullptr) const;
   virtual void drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
                                    const int selectorIndex, bool& coverRendered, bool& coverBufferStored,
                                    bool& bufferRestored, std::function<bool()> storeCoverBuffer) const;

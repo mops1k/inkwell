@@ -111,8 +111,7 @@ struct LibraryQuery {
   // `stats` is needed by the time- and progress-ordered keys and by the reading
   // status filter: one entry per index book, nullptr when the shelf has no
   // statistics to offer (tests, export).
-  void apply(const ShelfIndex& index, std::vector<uint16_t>& out,
-             const std::vector<SortStat>* stats = nullptr) const;
+  void apply(const ShelfIndex& index, std::vector<uint16_t>& out, const std::vector<SortStat>* stats = nullptr) const;
 
   // Distinct values of `field` present in the visible library, deduplicated and
   // sorted case-insensitively; books with an empty field or hidden from the
@@ -127,6 +126,10 @@ struct LibraryQuery {
   // rule in one place instead of per screen.
   void collectValueCounts(const ShelfIndex& index, FilterField field, std::vector<FilterValueCount>& out,
                           size_t cap = 200, const std::vector<SortStat>* stats = nullptr) const;
+
+  // How many visible books (hidden excluded, active filter ignored) the library
+  // holds: the number the "All books" browse chip shows even while a filter is active.
+  int countVisible(const ShelfIndex& index, const std::vector<SortStat>* stats = nullptr) const;
 
   // How many visible books (hidden excluded, no filter applied) carry a non-empty
   // value for `field`: the number the browse row for that field shows.

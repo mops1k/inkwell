@@ -65,6 +65,23 @@ void OpdsSettingsActivity::loop() {
   buttonNavigator.onPreviousList(selectedIndex, menuItems, [this] { requestUpdate(); });
 }
 
+bool OpdsSettingsActivity::onTouchTap(const int x, const int y) {
+  if (!popupMessage.empty() || showSaveError) {
+    popupMessage.clear();
+    showSaveError = false;
+    requestUpdate();
+    return true;
+  }
+  const auto& geometry = listHitGeometry_;
+  if (!geometry.valid) return true;
+  const Rect rect{geometry.x, geometry.y, geometry.width, geometry.height};
+  const int index = UITheme::listRowIndexAt(rect, geometry.itemCount, geometry.selectedIndex, geometry.rowHeight, x, y);
+  if (index < 0 || index >= getMenuItemCount()) return true;
+  selectedIndex = index;
+  handleSelection();
+  return true;
+}
+
 bool OpdsSettingsActivity::saveServer() {
   bool success = false;
 
@@ -198,8 +215,20 @@ void OpdsSettingsActivity::render(RenderLock&&) {
   const StrId fieldNames[] = {StrId::STR_SERVER_NAME, StrId::STR_OPDS_SERVER_URL, StrId::STR_USERNAME,
                               StrId::STR_PASSWORD};
 
+  const Rect listRect{0, contentTop, pageWidth, contentHeight};
+  const int rowHeight = metrics.listRowHeight;
+  listHitGeometry_ = {};
+  listHitGeometry_.x = listRect.x;
+  listHitGeometry_.y = listRect.y;
+  listHitGeometry_.width = listRect.width;
+  listHitGeometry_.height = listRect.height;
+  listHitGeometry_.rowHeight = rowHeight;
+  listHitGeometry_.itemCount = menuItems;
+  listHitGeometry_.selectedIndex = selectedIndex;
+  listHitGeometry_.valid = menuItems > 0 && rowHeight > 0 && contentHeight >= rowHeight;
+
   GUI.drawList(
-      renderer, Rect{0, contentTop, pageWidth, contentHeight}, menuItems, selectedIndex,
+      renderer, listRect, menuItems, selectedIndex,
       [this, &fieldNames](int index) {
         if (index < BASE_ITEMS) {
           return std::string(I18N.get(fieldNames[index]));

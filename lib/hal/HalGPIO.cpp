@@ -6,7 +6,9 @@
 #include <Wire.h>
 #include <XteinkDetect.h>
 #include <esp_sleep.h>
+#include <soc/soc_caps.h>
 
+#include "HalI2C.h"
 #include "QuickWakePolicy.h"
 
 // Global HalGPIO instance
@@ -115,6 +117,16 @@ HalGPIO::DeviceType detectDeviceTypeWithFingerprint() {
 }  // namespace
 
 void HalGPIO::begin() {
+#if FREEINK_DEVICE_X4PRO
+  // ESP32-S3 X4 Pro: a fixed profile, no C3 X3/X4 ADC-ladder sibling to probe.
+  // selectDevice() also asserts the board's power-rail latch (GPIO1).
+  _deviceType = DeviceType::X4Pro;
+  BoardConfig::selectDevice(BoardConfig::Board::XteinkX4Pro);
+  // The X4 Pro shares SDA39/SCL38 between GT911 touch (read on the sampler
+  // task) and the CW2017 gauge / BM8563 RTC (read on the loop task). Serialize
+  // those transactions.
+  HalI2C::begin();
+#else
   _deviceType = detectDeviceTypeWithFingerprint();
   BoardConfig::selectDevice(deviceIsX3() ? BoardConfig::Board::XteinkX3 : BoardConfig::Board::XteinkX4);
 
@@ -126,9 +138,22 @@ void HalGPIO::begin() {
   if (deviceIsX3() && BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279) {
     BoardConfig::selectDevice(BoardConfig::Board::XteinkX3Uc8279);
   }
+#endif
 
+#if FREEINK_DEVICE_X4PRO
+  {
+    HalI2C::Lock i2cLock;
+    inputMgr.begin();
+  }
+#else
   inputMgr.begin();
+#endif
+#if !FREEINK_DEVICE_X4PRO
+  // S3 display drivers initialize the global SPI bus with the X4 Pro pinout in
+  // their own begin(); the C3 constants below belong to the X3/X4 pinout and
+  // would put GPIO8 (X4 Pro frontlight) into SPI mode.
   SPI.begin(EPD_SCLK, SPI_MISO, EPD_MOSI, EPD_CS);
+#endif
 
   if (deviceIsX4()) {
     pinMode(BAT_GPIO0, INPUT);
@@ -148,12 +173,28 @@ void HalGPIO::pushEdgeLocked(uint8_t button, bool pressed, uint32_t timeMs) {
   edgeTail_ = next;
 }
 
+#if FREEINK_DEVICE_X4PRO
+// Push one completed touch gesture into the loop-drained FIFO. Caller holds
+// inputMux_. Like the button-edge queue, drop the newest when full.
+void HalGPIO::pushTouchEventLocked(const TouchEvent& event) {
+  const int next = (touchTail_ + 1) % TOUCH_BUF;
+  if (next == touchHead_) {
+    return;
+  }
+  touchBuf_[touchTail_] = event;
+  touchTail_ = next;
+}
+#endif
+
 // One sampling pass: read + debounce the buttons, then latch any edges. Runs on
 // the sampler task once started; also called synchronously from update() before
 // the sampler is up. inputMgr.update() does the ADC read and must run OUTSIDE the
 // critical section (analogRead may take the ADC driver mutex). Only the latching
 // of the results into the shared accumulators/queue is done under inputMux_.
 void HalGPIO::sampleOnce() {
+#if FREEINK_DEVICE_X4PRO
+  HalI2C::Lock i2cLock;
+#endif
   inputMgr.update();
 
   uint8_t live = 0;
@@ -167,11 +208,99 @@ void HalGPIO::sampleOnce() {
   const uint32_t now = millis();
   const unsigned long held = inputMgr.getHeldTime();
 
+#if FREEINK_DEVICE_X4PRO
+  // Touch gestures are one-shot flags on InputManager and would otherwise be
+  // overwritten by the next 10 ms sample before the loop task can run. Capture
+  // them here. Coordinates stay normalized in the panel-native frame; mapping to
+  // logical pixels happens where the current renderer orientation is known.
+  bool touchActivityNow = inputMgr.wasTouchActivity();
+  bool touchDownNow = false;
+  bool touchTapNow = false;
+  bool touchSwipeNow = false;
+  bool touchHoldNow = false;
+  bool homeTapNow = false;
+  bool homeLongNow = false;
+  float tapX = 0.0f;
+  float tapY = 0.0f;
+  float swipeX1 = 0.0f;
+  float swipeY1 = 0.0f;
+  float swipeX2 = 0.0f;
+  float swipeY2 = 0.0f;
+  float holdX = 0.0f;
+  float holdY = 0.0f;
+  unsigned long holdMs = 0;
+  if (inputMgr.hasTouch()) {
+    touchDownNow = inputMgr.isTouchPressed();
+    homeTapNow = inputMgr.wasHomeKeyTapped();
+    homeLongNow = inputMgr.wasHomeKeyLongPressed();
+    if (homeTapNow || homeLongNow || inputMgr.wasHomeKeyPressed()) touchActivityNow = true;
+    if (inputMgr.wasSwipe(swipeX1, swipeY1, swipeX2, swipeY2)) {
+      touchSwipeNow = true;
+    } else if (inputMgr.wasTouchTap(tapX, tapY)) {
+      touchTapNow = true;
+    }
+    if (touchDownNow) {
+      // A held contact counts as activity for the whole hold, not just its edges.
+      touchActivityNow = true;
+      // A stationary finger past the threshold becomes one Hold. Once fired, the
+      // rest of this contact is suppressed so its release cannot also be a tap.
+      if (!touchSwipeNow && inputMgr.isTouchTapCandidate(holdX, holdY, holdMs) && holdMs >= TOUCH_HOLD_MS) {
+        touchHoldNow = true;
+      }
+    }
+  }
+#endif
+
   portENTER_CRITICAL(&inputMux_);
   liveState_ = live;
   accumPressed_ |= pressed;
   accumReleased_ |= released;
   heldTimeSnapshot_ = held;
+#if FREEINK_DEVICE_X4PRO
+  liveTouchDown_ = touchDownNow;
+  accumTouchActivity_ = accumTouchActivity_ || touchActivityNow;
+  if (homeLongNow) {
+    TouchEvent event;
+    event.type = TouchEvent::Type::HomeLong;
+    pushTouchEventLocked(event);
+  }
+  if (homeTapNow) {
+    TouchEvent event;
+    event.type = TouchEvent::Type::HomeTap;
+    pushTouchEventLocked(event);
+  }
+  if (touchHoldNow && !touchSuppress_ && !touchHoldFired_) {
+    TouchEvent event;
+    event.type = TouchEvent::Type::Hold;
+    event.x1 = holdX;
+    event.y1 = holdY;
+    event.heldMs = static_cast<uint32_t>(holdMs);
+    pushTouchEventLocked(event);
+    touchHoldFired_ = true;
+    touchSuppress_ = true;
+  }
+  if (!touchSuppress_) {
+    if (touchSwipeNow) {
+      TouchEvent event;
+      event.type = TouchEvent::Type::Swipe;
+      event.x1 = swipeX1;
+      event.y1 = swipeY1;
+      event.x2 = swipeX2;
+      event.y2 = swipeY2;
+      pushTouchEventLocked(event);
+    } else if (touchTapNow) {
+      TouchEvent event;
+      event.type = TouchEvent::Type::Tap;
+      event.x1 = tapX;
+      event.y1 = tapY;
+      pushTouchEventLocked(event);
+    }
+  }
+  if (!touchDownNow) {
+    touchSuppress_ = false;
+    touchHoldFired_ = false;
+  }
+#endif
   for (uint8_t i = 0; i <= BTN_POWER; i++) {
     // A debounced button makes at most one transition per pass, so a button can
     // appear in pressed or released here, never both.
@@ -198,11 +327,16 @@ void HalGPIO::startInputSampler() {
   samplerRunning_ = true;
   sampleOnce();  // prime so the first loop iteration sees current state
   // Priority above the Arduino loop task (1) so the 10ms cadence holds even while
-  // the loop task is busy in a long build slice. 2 KB stack: the sampler's deepest
-  // path (inputMgr.update → analogRead) was measured at ~380 bytes peak on device,
-  // so this leaves >4x headroom while staying small (this codebase is sensitive to
-  // stack-into-heap spills). Watch the btnSampler high-water [MEM] line if changed.
+  // the loop task is busy in a long build slice. The C3 sampler's deepest path
+  // (inputMgr.update → analogRead) was measured at ~380 bytes peak on device, so
+  // 2 KB leaves >4x headroom. The X4 Pro path additionally goes through I2C/GT911
+  // polling and is deeper, so it gets 4 KB. Watch the btnSampler high-water [MEM]
+  // line if changed (this codebase is sensitive to stack-into-heap spills).
+#if FREEINK_DEVICE_X4PRO
+  xTaskCreate(&HalGPIO::samplerTask, "btnsample", 4096, this, 2, &samplerTaskHandle_);
+#else
   xTaskCreate(&HalGPIO::samplerTask, "btnsample", 2048, this, 2, &samplerTaskHandle_);
+#endif
 }
 
 void HalGPIO::stopInputSampler() {
@@ -219,6 +353,9 @@ bool HalGPIO::hasPendingInput() const {
   bool pending = false;
   portENTER_CRITICAL_SAFE(const_cast<portMUX_TYPE*>(&inputMux_));
   pending = accumPressed_ != 0;
+#if FREEINK_DEVICE_X4PRO
+  pending = pending || accumTouchActivity_ || liveTouchDown_ || touchHead_ != touchTail_;
+#endif
   portEXIT_CRITICAL_SAFE(const_cast<portMUX_TYPE*>(&inputMux_));
   return pending;
 }
@@ -246,6 +383,49 @@ void HalGPIO::flushButtonEdges() {
   snapReleased_ = 0;
 }
 
+bool HalGPIO::hasTouch() const {
+#if FREEINK_DEVICE_X4PRO
+  return inputMgr.hasTouch();
+#else
+  return false;
+#endif
+}
+
+bool HalGPIO::isTouching() const { return snapTouchDown_; }
+
+bool HalGPIO::wasTouchActivity() const { return snapTouchActivity_; }
+
+bool HalGPIO::popTouchEvent(TouchEvent& out) {
+#if FREEINK_DEVICE_X4PRO
+  bool got = false;
+  portENTER_CRITICAL(&inputMux_);
+  if (touchHead_ != touchTail_) {
+    out = touchBuf_[touchHead_];
+    touchHead_ = (touchHead_ + 1) % TOUCH_BUF;
+    got = true;
+  }
+  portEXIT_CRITICAL(&inputMux_);
+  return got;
+#else
+  (void)out;
+  return false;
+#endif
+}
+
+void HalGPIO::flushTouchEvents() {
+#if FREEINK_DEVICE_X4PRO
+  portENTER_CRITICAL(&inputMux_);
+  touchHead_ = 0;
+  touchTail_ = 0;
+  accumTouchActivity_ = false;
+  // A contact already in progress at the flush belongs to the old screen. Keep
+  // suppressing it (and its hold) until the finger lifts.
+  touchSuppress_ = liveTouchDown_;
+  touchHoldFired_ = liveTouchDown_;
+  portEXIT_CRITICAL(&inputMux_);
+#endif
+}
+
 void HalGPIO::update() {
   if (samplerRunning_) {
     // Drain the sampler's accumulated edges + latest state into the loop-side
@@ -257,6 +437,11 @@ void HalGPIO::update() {
     snapReleased_ = accumReleased_;
     accumPressed_ = 0;
     accumReleased_ = 0;
+#if FREEINK_DEVICE_X4PRO
+    snapTouchDown_ = liveTouchDown_;
+    snapTouchActivity_ = accumTouchActivity_;
+    accumTouchActivity_ = false;
+#endif
     portEXIT_CRITICAL(&inputMux_);
   } else {
     // Pre-sampler (early boot): sample synchronously on the calling task.
@@ -267,6 +452,11 @@ void HalGPIO::update() {
     snapReleased_ = accumReleased_;
     accumPressed_ = 0;
     accumReleased_ = 0;
+#if FREEINK_DEVICE_X4PRO
+    snapTouchDown_ = liveTouchDown_;
+    snapTouchActivity_ = accumTouchActivity_;
+    accumTouchActivity_ = false;
+#endif
     portEXIT_CRITICAL(&inputMux_);
   }
   pollPowerStatus();
@@ -391,6 +581,10 @@ HalGPIO::WakeCheck HalGPIO::verifyPowerButtonWakeup(WakeGestures gestures, uint1
   const auto stamp = [](unsigned long ms) { return static_cast<uint16_t>(ms > UINT16_MAX ? UINT16_MAX : ms); };
 
   pinMode(InputManager::POWER_BUTTON_PIN, INPUT_PULLUP);
+#if FREEINK_DEVICE_X4PRO
+  // X4 Pro wakes on any power-button press; there is no hold pattern to verify.
+  return {WakeVerdict::ShortPress, stamp(millis()), 0};
+#endif
   if (digitalRead(InputManager::POWER_BUTTON_PIN) != LOW) {
     if (quick_wake::acceptReleasedTap(gestures.shortAllowed, trustedQuickWake)) {
       return {WakeVerdict::ShortPress, stamp(millis()), 0};
@@ -473,6 +667,13 @@ HalGPIO::PowerStatus HalGPIO::getPowerStatus() const {
     const uint8_t snapshot = x3PowerSnapshot_.load(std::memory_order_relaxed);
     return {false, false, (snapshot & 1) != 0, (snapshot & 2) != 0};
   }
+  if (deviceIsX4Pro()) {
+    // X4 Pro's VBUS/USB-detect pin is not conclusively identified (freeink-sdk
+    // docs/xteink-x4pro-support.md) and the CW2017 gauge has no charge state.
+    // Report external power as unknown rather than reading GPIO20, which is
+    // not wired to VBUS on this board.
+    return {false, false, false, false};
+  }
   // X4: U0RXD/GPIO20 detects VBUS, not the charger's active/full phase.
   return {true, digitalRead(UART0_RXD) == HIGH, false, false};
 }
@@ -515,8 +716,13 @@ HalGPIO::WakeupReason HalGPIO::getWakeupReason() const {
   // matched nothing and fell through to Other, so setup() skipped the hold verification entirely
   // and any tap woke the device. Plugging USB does not pull this pin low, so the AfterUSBPower
   // case below (POWERON + USB) is unaffected.
+  bool deepSleepButtonWake = wakeupCause == ESP_SLEEP_WAKEUP_GPIO;
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+  // ESP32-S3 (X4 Pro) uses RTC ext1 for the power-button wakeup.
+  deepSleepButtonWake = deepSleepButtonWake || wakeupCause == ESP_SLEEP_WAKEUP_EXT1;
+#endif
   if ((wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_POWERON && !usbConnected) ||
-      (wakeupCause == ESP_SLEEP_WAKEUP_GPIO && resetReason == ESP_RST_DEEPSLEEP)) {
+      (deepSleepButtonWake && resetReason == ESP_RST_DEEPSLEEP)) {
     return WakeupReason::PowerButton;
   }
   if (wakeupCause == ESP_SLEEP_WAKEUP_UNDEFINED && resetReason == ESP_RST_UNKNOWN && usbConnected) {

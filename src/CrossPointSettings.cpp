@@ -40,6 +40,14 @@ void CrossPointSettings::normalizeDependentSettings(CrossPointSettings& settings
   if (settings.powerWakeMode >= POWER_WAKE_MODE_COUNT) settings.powerWakeMode = POWER_WAKE_SHORT;
   if (settings.uiTextSize > UiTextSize::Medium) settings.uiTextSize = UiTextSize::Normal;
   if (settings.uiFontStyle > 1) settings.uiFontStyle = 0;
+  if (settings.touchPageTurn >= TOUCH_PAGE_TURN_COUNT) settings.touchPageTurn = TOUCH_PAGE_TAP;
+  if (settings.homeKeyLongAction >= HOME_KEY_LONG_ACTION_COUNT) {
+    settings.homeKeyLongAction = HOME_LONG_READER_MENU;
+  }
+  if (settings.frontlightBrightness > 100) settings.frontlightBrightness = 100;
+  if (settings.frontlightWarmth > 100) settings.frontlightWarmth = 100;
+  if (settings.frontlightOn > 1) settings.frontlightOn = 0;
+  if (settings.frontlightRestoreOnWake > 1) settings.frontlightRestoreOnWake = 1;
   if (settings.tiltPageTurn == 2) {
     settings.tiltPageTurn = 1;
     settings.tiltDirection = 1;
@@ -78,7 +86,9 @@ void CrossPointSettings::loadStartupFromNvs() {
   Preferences nvs;
   nvs.begin("Crosspoint", true);  // read-only
   btnShortPower = nvs.getUChar("bSPwr", BTN_DEFAULT);
-  btnDoublePower = nvs.getUChar("bDPwr", BTN_DEFAULT);
+  // A missing startup key must fall back to the board default, not always
+  // BTN_DEFAULT: a fresh X4 Pro still gets double-Power frontlight toggle.
+  btnDoublePower = nvs.getUChar("bDPwr", kDefaultDoublePowerAction);
   btnLongPower = nvs.getUChar("bLPwr", BTN_DEFAULT);
   powerWakeMode = nvs.getUChar("pWake", POWER_WAKE_SHORT);
   if (powerWakeMode >= POWER_WAKE_MODE_COUNT) powerWakeMode = POWER_WAKE_SHORT;

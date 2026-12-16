@@ -57,7 +57,8 @@ void saveBeforeSleep(bool keepLpAlive);
 /// to NVS for cold boot (stale, but better than nothing).
 void restore();
 
-/// Read the X3 hardware RTC once without enabling automatic clock maintenance.
+/// Read the external hardware RTC (DS3231 on X3, BM8563 on X4 Pro) once without
+/// enabling automatic clock maintenance.
 bool restoreExternalDate();
 
 /// Returns the current best-effort wall-clock epoch, or 0 if the clock was

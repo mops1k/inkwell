@@ -15,6 +15,10 @@ class HalStorage {
  public:
   HalStorage();
   bool begin();
+  // Re-run the mount sequence after a failed boot mount (e.g. the user
+  // inserted a card and chose "refresh library"). Returns true when the volume
+  // is ready; a no-op true when it already is.
+  bool remount();
   bool ready() const;
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. Returns empty string on failure.
@@ -50,6 +54,12 @@ class HalStorage {
   uint64_t sdTotalBytes() const;
   uint64_t sdUsedBytes();
   uint64_t sdFreeBytes();
+
+  // Diagnostic only, filled in when begin() gave up: the card command the manual SPI
+  // probe failed on — "CMD0", "CMD8", "ACMD41", "CMD58" — or "mount" when the card
+  // answers the whole init sequence but its volume still does not mount. Empty when
+  // the probe was not reached (no card slot, SD disabled) or the probe itself passed.
+  const char* sdProbeStage() const;
 
   static HalStorage& getInstance() { return instance; }
 

@@ -34,7 +34,7 @@ SHA-256), поэтому на установку с карты номер не �
 | mDNS-хост Calibre | `crosspoint` | `inkwell` |
 | Hostname в Wi-Fi-сети (`WifiSelectionActivity.cpp`) | `CrossPoint-Reader-<MAC>` | `Inkwell-Reader-<MAC>` |
 | Заголовки и футеры веб-страниц | `CrossPoint Reader` | `Inkwell Reader` / `Inkwell` |
-| Имя релизного файла (`scripts/package_stable_release.py`, workflows) | `firmware-Paperio-Reader-<ver>.bin` | `firmware-inkwell-<ver>.bin` |
+| Имя релизного файла (workflows) | `firmware-Paperio-Reader-<ver>.bin` | `firmware-inkwell-<ver>.bin` |
 | i18n `STR_CROSSPOINT` (24 языка) | `Paperio Reader` | `Inkwell` |
 | i18n `STR_SYSTEM_UPDATE_TYPE1` | `Обновления Paperio Reader` | `Обновления Inkwell` |
 | User-Agent HTTP (`HttpDownloader`, KOReader-синхронизация) | `PaperioReader-ESP32-<ver>` | `Inkwell-ESP32-<ver>` |

@@ -75,6 +75,20 @@ class MenuListActivity : public Activity {
   ButtonNavigator buttonNavigator;
   bool submenusPrepared = false;
 
+  // Geometry captured from the last drawMenuList() call, so a tap resolves against
+  // the same page window the theme rendered instead of guessing from the current index.
+  struct ListHitGeometry {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int rowHeight = 0;
+    int itemCount = 0;
+    int selectedIndex = 0;
+    bool valid = false;
+  };
+  ListHitGeometry listHitGeometry_;
+
   // Call after building/rebuilding menuItems to wire up the selectable predicate.
   void initMenuList();
 
@@ -110,4 +124,6 @@ class MenuListActivity : public Activity {
 
   void onEnter() override;
   void loop() override;
+  bool onTouchTap(int x, int y) override;
+  bool onTouchSwipe(int xStart, int yStart, int xEnd, int yEnd) override;
 };

@@ -51,6 +51,11 @@ class Activity {
   virtual bool skipLoopDelay() { return false; }
   virtual bool preventAutoSleep() { return false; }
   virtual bool isReaderActivity() const { return false; }
+  // True only for the main reading views that own page-turn touch zones. Reader-context
+  // overlays (dictionary, clippings, clip selection) still report isReaderActivity() for
+  // action/refresh semantics, but taps on them use the generic fallback instead of
+  // turning pages or opening the reader menu.
+  virtual bool hasReaderTouchZones() const { return false; }
 
   // Return true while this activity owns the raw serial input stream (e.g. the
   // USB serial file-transfer activity reading a binary protocol). When true,
@@ -73,6 +78,28 @@ class Activity {
   // current activity. Override in reader activities to handle reader-specific actions.
   // Non-reader activities can ignore this (default is no-op).
   virtual void onButtonAction(CrossPointSettings::BUTTON_ACTION) {}
+
+  // Touch input in logical screen coordinates (already mapped for the current
+  // orientation). Return true when the activity handled the gesture; returning
+  // false lets ActivityManager apply its global gesture/fallback rules. Screens
+  // that implement hit-testing override these for the elements they draw.
+  virtual bool onTouchTap(int x, int y) {
+    (void)x;
+    (void)y;
+    return false;
+  }
+  virtual bool onTouchLongPress(int x, int y) {
+    (void)x;
+    (void)y;
+    return false;
+  }
+  virtual bool onTouchSwipe(int xStart, int yStart, int xEnd, int yEnd) {
+    (void)xStart;
+    (void)yStart;
+    (void)xEnd;
+    (void)yEnd;
+    return false;
+  }
 
   // A screen can reserve a long Back press for its own navigation.
   virtual bool hasFastBackExit() const { return false; }

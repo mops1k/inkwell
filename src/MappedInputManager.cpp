@@ -75,17 +75,58 @@ uint8_t MappedInputManager::rawIndex(const Button button) const {
   return 0xFF;
 }
 
-bool MappedInputManager::wasPressed(const Button button) const { return mapButton(button, &HalGPIO::wasPressed); }
+bool MappedInputManager::wasPressed(const Button button) const {
+  return mapButton(button, &HalGPIO::wasPressed) || (virtualPressed_ & buttonBit(button)) != 0;
+}
 
-bool MappedInputManager::wasReleased(const Button button) const { return mapButton(button, &HalGPIO::wasReleased); }
+bool MappedInputManager::wasReleased(const Button button) const {
+  return mapButton(button, &HalGPIO::wasReleased) || (virtualReleased_ & buttonBit(button)) != 0;
+}
 
-bool MappedInputManager::isPressed(const Button button) const { return mapButton(button, &HalGPIO::isPressed); }
+bool MappedInputManager::isPressed(const Button button) const {
+  return mapButton(button, &HalGPIO::isPressed) || (virtualState_ & buttonBit(button)) != 0;
+}
 
-bool MappedInputManager::wasAnyPressed() const { return gpio.wasAnyPressed(); }
+bool MappedInputManager::wasAnyPressed() const { return gpio.wasAnyPressed() || virtualPressed_ != 0; }
 
-bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased(); }
+bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased() || virtualReleased_ != 0; }
 
 unsigned long MappedInputManager::getHeldTime() const { return gpio.getHeldTime(); }
+
+uint8_t MappedInputManager::buttonBit(const Button button) {
+  return static_cast<uint8_t>(1u << static_cast<uint8_t>(button));
+}
+
+void MappedInputManager::injectVirtualPress(const Button button) const {
+  const uint8_t bit = buttonBit(button);
+  virtualPressed_ |= bit;
+  virtualState_ |= bit;
+  virtualPendingRelease_ |= bit;
+}
+
+void MappedInputManager::advanceVirtualInput() const {
+  virtualPressed_ = 0;
+  virtualReleased_ = virtualPendingRelease_;
+  virtualState_ = 0;
+  virtualPendingRelease_ = 0;
+}
+
+void MappedInputManager::clearVirtualInput() const {
+  virtualPressed_ = 0;
+  virtualReleased_ = 0;
+  virtualState_ = 0;
+  virtualPendingRelease_ = 0;
+}
+
+void MappedInputManager::flushRawEdges() const {
+  gpio.flushButtonEdges();
+  flushTouchEvents();
+}
+
+void MappedInputManager::flushTouchEvents() const {
+  gpio.flushTouchEvents();
+  clearVirtualInput();
+}
 
 MappedInputManager::Labels MappedInputManager::mapLabels(const char* back, const char* confirm, const char* previous,
                                                          const char* next) const {

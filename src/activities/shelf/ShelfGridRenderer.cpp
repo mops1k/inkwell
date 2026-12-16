@@ -174,6 +174,26 @@ void drawProgress(GfxRenderer& renderer, int x, int y, int width, int progressPe
   }
 }
 
+// Shared chip layout: both drawing and touch hit-testing walk the same measured
+// rects, so a style/font change cannot make the tap target drift from the label.
+template <typename Fn>
+void forEachChip(const GfxRenderer& renderer, const GridArea& pageArea, const ChipsRow& row, Fn&& fn) {
+  const int lineHeight = renderer.getLineHeight(kCaptionFont);
+  const int chipHeight = kChipsRowHeight - 6;
+  const int textY = pageArea.y + (chipHeight - lineHeight) / 2 + 2;
+  int x = pageArea.x;
+  for (size_t i = 0; i < row.count; ++i) {
+    const std::string& label = row.chips[i].label;
+    const int chipWidth = renderer.getTextWidth(kCaptionFont, label.c_str()) + 16;
+    // A chip that would spill off the panel is not drawn: a clipped label reads as
+    // a broken key hint, and the counts only ever grow.
+    if (x + chipWidth > pageArea.x + pageArea.width) break;
+    const Rect chip{x, pageArea.y + 2, chipWidth, chipHeight};
+    if (!fn(static_cast<int>(i), chip, textY)) break;
+    x += chipWidth + 8;
+  }
+}
+
 }  // namespace
 
 GridArea gridAreaForCells(const GridArea& area) {
@@ -192,31 +212,35 @@ Rect footerRowBounds(const GridArea& area) {
 
 void drawChipsRow(GfxRenderer& renderer, const GridArea& pageArea, const ChipsRow& row) {
   if (row.chips == nullptr || row.count == 0) return;
-  const int lineHeight = renderer.getLineHeight(kCaptionFont);
-  const int chipHeight = kChipsRowHeight - 6;
-  const int textY = pageArea.y + (chipHeight - lineHeight) / 2 + 2;
-  int x = pageArea.x;
-  for (size_t i = 0; i < row.count; ++i) {
+  forEachChip(renderer, pageArea, row, [&](int i, const Rect& chip, int textY) {
     const std::string& label = row.chips[i].label;
-    const int chipWidth = renderer.getTextWidth(kCaptionFont, label.c_str()) + 16;
-    // A chip that would spill off the panel is not drawn: a clipped label reads as
-    // a broken key hint, and the counts only ever grow.
-    if (x + chipWidth > pageArea.x + pageArea.width) break;
-    const Rect chip{x, pageArea.y + 2, chipWidth, chipHeight};
-    if (static_cast<int>(i) == row.active) {
+    if (i == row.active) {
       // Active browse: inverted, exactly the focus plate the cells use.
       renderer.fillRect(chip.x, chip.y, chip.width, chip.height, true);
       renderer.drawText(kCaptionFont, chip.x + 8, textY, label.c_str(), false);
     } else {
       renderer.drawText(kCaptionFont, chip.x + 8, textY, label.c_str(), true);
     }
-    if (static_cast<int>(i) == row.focused) {
+    if (i == row.focused) {
       // Keyboard cursor: a frame outside the chip, so it stays visible on top of
       // an inverted (active) chip and never hides the label.
       renderer.drawRect(chip.x - 2, chip.y - 2, chip.width + 4, chip.height + 4, true);
     }
-    x += chipWidth + 8;
-  }
+    return true;
+  });
+}
+
+int chipIndexAt(const GfxRenderer& renderer, const GridArea& pageArea, const ChipsRow& row, int x, int y) {
+  if (row.chips == nullptr || row.count == 0) return -1;
+  int found = -1;
+  forEachChip(renderer, pageArea, row, [&](int i, const Rect& chip, int) {
+    if (x >= chip.x && x < chip.x + chip.width && y >= chip.y && y < chip.y + chip.height) {
+      found = i;
+      return false;
+    }
+    return true;
+  });
+  return found;
 }
 
 GridMetrics gridMetrics(
@@ -259,6 +283,16 @@ Rect cellBounds(const GridMetrics& metrics, int indexInPage) {
   const int y = area.y + row * (metrics.cellH + metrics.captionH + metrics.gapY);
   return Rect{x - kSelectionInset, y - kSelectionInset, metrics.cellW + kSelectionInset * 2,
               metrics.cellH + metrics.captionH + kSelectionInset * 2};
+}
+
+int cellIndexAt(const GridMetrics& metrics, int count, int x, int y) {
+  for (int i = 0; i < count; ++i) {
+    const Rect bounds = cellBounds(metrics, i);
+    if (x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bounds.y + bounds.height) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 Rect choiceBandBounds(GfxRenderer& renderer, const GridMetrics& metrics, int indexInPage) {
@@ -332,32 +366,46 @@ namespace {
 void drawFooterStrip(GfxRenderer& renderer, const PageView& page) {
   const Rect footer = footerRowBounds(page.pageArea);
   if (footer.width <= 0) return;
+  const int lineHeight = renderer.getLineHeight(kCaptionFont);
+  const int textY = footer.y + std::max(2, (footer.height - lineHeight) / 2);
   char counter[24];
   std::snprintf(counter, sizeof(counter), "%d/%d", page.page + 1, std::max(1, page.pageCount));
   const int counterWidth = renderer.getTextWidth(kCaptionFont, counter);
-  renderer.drawText(kCaptionFont, footer.x + footer.width - counterWidth, footer.y, counter);
+  renderer.drawText(kCaptionFont, footer.x + footer.width - counterWidth, textY, counter);
   if (page.footerText == nullptr || page.footerText[0] == '\0') return;
   // Never let the two halves collide: the footer yields, the page counter stays
   // whole (it is the cue that tells the user more books exist).
   const int room = footer.width - counterWidth - 16;
   if (room <= 40) return;
   const std::string fitted = renderer.truncatedText(kCaptionFont, page.footerText, room);
-  renderer.drawText(kCaptionFont, footer.x, footer.y, fitted.c_str());
+  renderer.drawText(kCaptionFont, footer.x, textY, fitted.c_str());
 }
 
 // Empty page: the reason plus the action that fixes it, both centred — "why it is
 // empty" and "what to do about it" in one glance.
 void drawEmptyPage(GfxRenderer& renderer, const GridArea& area, const PageView& page) {
+  const int lineHeight = renderer.getLineHeight(kCaptionFont);
   const int textWidth = renderer.getTextWidth(kCaptionFont, page.emptyText);
-  const int textY = area.y + area.height / 2;
+  const bool hasHint = page.emptyHint != nullptr && page.emptyHint[0] != '\0';
+  int textY = area.y + area.height / 2 - (hasHint ? lineHeight / 2 : 0);
   renderer.drawText(kCaptionFont, area.x + (area.width - textWidth) / 2, textY, page.emptyText);
+  if (hasHint) {
+    const auto lines = renderer.wrappedText(kCaptionFont, page.emptyHint, std::max(1, area.width - 24), 2);
+    textY += lineHeight + 4;
+    for (const auto& line : lines) {
+      const int lineWidth = renderer.getTextWidth(kCaptionFont, line.c_str());
+      renderer.drawText(kCaptionFont, area.x + (area.width - lineWidth) / 2, textY, line.c_str());
+      textY += lineHeight;
+    }
+  } else {
+    textY += lineHeight;
+  }
   if (page.emptyActionText == nullptr || page.emptyActionText[0] == '\0') return;
   const int actionWidth = renderer.getTextWidth(kCaptionFont, page.emptyActionText);
-  const int actionY = textY + renderer.getLineHeight(kCaptionFont) + 8;
+  const int actionY = textY + 8;
   constexpr int kFramePad = 10;
   const int frameX = area.x + (area.width - actionWidth) / 2;
-  renderer.drawRect(frameX - kFramePad, actionY - 4, actionWidth + kFramePad * 2,
-                    renderer.getLineHeight(kCaptionFont) + 8, true);
+  renderer.drawRect(frameX - kFramePad, actionY - 4, actionWidth + kFramePad * 2, lineHeight + 8, true);
   renderer.drawText(kCaptionFont, frameX, actionY, page.emptyActionText);
 }
 
@@ -452,6 +500,16 @@ int listPageCapacity(const RowMetrics& metrics) { return std::max(1, metrics.row
 
 Rect listRowBounds(const RowMetrics& metrics, int indexInPage) {
   return Rect{metrics.area.x, metrics.area.y + indexInPage * metrics.rowHeight, metrics.area.width, metrics.rowHeight};
+}
+
+int listRowIndexAt(const RowMetrics& metrics, int count, int x, int y) {
+  for (int i = 0; i < count; ++i) {
+    const Rect bounds = listRowBounds(metrics, i);
+    if (x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bounds.y + bounds.height) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 void drawShelfListPage(GfxRenderer& renderer, const RowMetrics& metrics, const PageView& page) {
@@ -568,6 +626,19 @@ Rect overlayRowBounds(const OverlayGeometry& geometry, int itemIndex) {
   const int top = geometry.box.y + 10 + row * geometry.rowHeight - 6;
   const int height = geometry.rowHeight + 8;
   return Rect{geometry.box.x, top, geometry.box.width, height};
+}
+
+int overlayItemAt(const OverlayGeometry& geometry, int itemCount, int x, int y) {
+  if (geometry.rowHeight <= 0 || geometry.visibleRows <= 0) return -1;
+  for (int row = 0; row < geometry.visibleRows; ++row) {
+    const int item = geometry.firstRow + row;
+    if (item < 0 || item >= itemCount) break;
+    const Rect bounds = overlayRowBounds(geometry, item);
+    if (x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bounds.y + bounds.height) {
+      return item;
+    }
+  }
+  return -1;
 }
 
 }  // namespace shelfui

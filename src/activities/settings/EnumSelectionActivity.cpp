@@ -8,6 +8,7 @@
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/ListLayout.h"
 
 uint16_t EnumSelectionActivity::optionCount() const {
   return overrideCount > 0 ? overrideCount : setting.getEnumOptionCount();
@@ -50,6 +51,45 @@ void EnumSelectionActivity::loop() {
 void EnumSelectionActivity::handleSelection() {
   setting.setEnumSelectedIndex(static_cast<uint8_t>(selectedIndex));
   finish();
+}
+
+bool EnumSelectionActivity::onTouchTap(const int x, const int y) {
+  if (!listGeometryValid_ || rowHeight_ <= 0) {
+    if (overlayPanel) finish();
+    return true;
+  }
+  const Rect rect{listX_, listY_, listWidth_, listHeight_};
+  const int index = UITheme::listRowIndexAt(rect, static_cast<int>(optionCount()), selectedIndex, rowHeight_, x, y);
+  if (index >= 0 && index < static_cast<int>(optionCount())) {
+    selectedIndex = index;
+    handleSelection();
+    return true;
+  }
+  // A tap outside the bottom-sheet chooser cancels it; elsewhere the empty
+  // area is inert.
+  if (overlayPanel) finish();
+  return true;
+}
+
+bool EnumSelectionActivity::onTouchSwipe(const int xStart, const int yStart, const int xEnd, const int yEnd) {
+  if (!listGeometryValid_ || rowHeight_ <= 0) return false;
+  const int dx = xEnd - xStart;
+  const int dy = yEnd - yStart;
+  const int adx = dx < 0 ? -dx : dx;
+  const int ady = dy < 0 ? -dy : dy;
+  if (ady <= adx || dy == 0) return false;
+  if (xStart < listX_ || xStart >= listX_ + listWidth_ || yStart < listY_ || yStart >= listY_ + listHeight_) {
+    return false;
+  }
+  const int pageItems = listHeight_ / rowHeight_;
+  if (pageItems <= 0) return false;
+  const int target =
+      ListLayout::pageStartForDirection(selectedIndex, static_cast<int>(optionCount()), pageItems, dy < 0 ? 1 : -1);
+  if (target >= 0) {
+    selectedIndex = target;
+    requestUpdate();
+  }
+  return true;
 }
 
 void EnumSelectionActivity::render(RenderLock&&) {
@@ -99,9 +139,16 @@ void EnumSelectionActivity::render(RenderLock&&) {
 
   const int count = static_cast<int>(optionCount());
   const uint8_t activeIndex = setting.getEnumSelectedIndex();
+  const Rect listRect{contentRect.x, contentTop, contentRect.width, contentHeight};
+  rowHeight_ = metrics.listRowHeight;
+  listX_ = listRect.x;
+  listY_ = listRect.y;
+  listWidth_ = listRect.width;
+  listHeight_ = listRect.height;
+  listGeometryValid_ = count > 0 && rowHeight_ > 0 && listHeight_ >= rowHeight_;
   GUI.drawList(
-      renderer, Rect{contentRect.x, contentTop, contentRect.width, contentHeight}, count, selectedIndex,
-      [this](int index) { return optionLabel(static_cast<uint8_t>(index)); }, nullptr, nullptr,
+      renderer, listRect, count, selectedIndex, [this](int index) { return optionLabel(static_cast<uint8_t>(index)); },
+      nullptr, nullptr,
       [activeIndex](int index) -> std::string {
         return index == static_cast<int>(activeIndex) ? tr(STR_SELECTED) : "";
       },

@@ -157,37 +157,39 @@ void OtaUpdateActivity::render(RenderLock&&) {
     const char* reason = "";
     switch (failureReason) {
       case OtaUpdater::HTTP_ERROR:
-        reason = "Network error (HTTP request failed)";
+        reason = tr(STR_OTA_ERR_NETWORK);
         break;
       case OtaUpdater::JSON_PARSE_ERROR:
-        reason = "Could not parse release info";
+        reason = tr(STR_OTA_ERR_PARSE);
         break;
       case OtaUpdater::UPDATE_OLDER_ERROR:
-        reason = "Available version is not newer";
+        reason = tr(STR_OTA_ERR_OLDER);
         break;
       case OtaUpdater::OOM_ERROR:
-        reason = "Out of memory";
+        reason = tr(STR_OTA_ERR_OOM);
         break;
       case OtaUpdater::LOW_MEMORY:
-        reason = "Not enough free memory for the update check";
+        reason = tr(STR_OTA_ERR_LOW_MEMORY);
         break;
       case OtaUpdater::METADATA_TOO_LARGE_ERROR:
         reason = tr(STR_RELEASE_METADATA_TOO_LARGE);
         break;
       case OtaUpdater::MANIFEST_MISSING:
-        reason = "Release has no firmware manifest";
+        reason = tr(STR_OTA_ERR_NO_MANIFEST);
         break;
       case OtaUpdater::MANIFEST_INVALID:
-        reason = "Manifest does not verify this image";
+        reason = tr(STR_OTA_ERR_MANIFEST_INVALID);
         break;
       case OtaUpdater::INTERNAL_UPDATE_ERROR:
-        reason = "Internal update error";
+        reason = tr(STR_OTA_ERR_INTERNAL);
         break;
       case OtaUpdater::NO_UPDATE:
-        reason = "No firmware asset found";
+        reason = tr(STR_OTA_ERR_NO_ASSET);
         break;
       case OtaUpdater::VALIDATE_FAILED:
-        reason = "Bootloader incompatible - reflash via USB with PlatformIO";
+        // Not a bootloader problem: the written image failed our own checks
+        // (size, digest or project identity) before the slot was armed.
+        reason = tr(STR_OTA_ERR_VALIDATE);
         break;
       default:
         break;
@@ -195,8 +197,10 @@ void OtaUpdateActivity::render(RenderLock&&) {
     if (reason[0] != '\0') {
       renderer.drawCenteredText(SMALL_FONT_ID, top + height + metrics.verticalSpacing, reason);
     }
+    // Technical details (HTTP/TLS codes, sizes, hashes) help more than a generic
+    // label, so show them for every failure that has any, not just network ones.
     const auto& details = updater.getDownloadErrorDetails();
-    if (failureReason == OtaUpdater::HTTP_ERROR && !details.empty()) {
+    if (!details.empty()) {
       renderer.drawCenteredText(SMALL_FONT_ID,
                                 top + height + renderer.getLineHeight(SMALL_FONT_ID) + 2 * metrics.verticalSpacing,
                                 details.c_str());

@@ -60,9 +60,11 @@ using SettingVisitor = void (*)(const void*, SettingInfo&&);
 // contiguous heap block that may be unavailable after restoring the display.
 inline void visitSettings(const void* context, SettingVisitor visitor) {
   const bool isX3 = gpio.deviceIsX3();
+  const bool isX4Pro = gpio.deviceIsX4Pro();
   const auto add = [&](auto&& setting) {
     if ((setting.deviceTarget == SettingDeviceTarget::X3 && !isX3) ||
-        (setting.deviceTarget == SettingDeviceTarget::X4 && isX3)) {
+        (setting.deviceTarget == SettingDeviceTarget::X4 && isX3) ||
+        (setting.deviceTarget == SettingDeviceTarget::X4PRO && !isX4Pro)) {
       return;
     }
     visitor(context, std::move(setting));
@@ -94,7 +96,8 @@ inline void visitSettings(const void* context, SettingVisitor visitor) {
                                                StrId::STR_BTN_ACT_DICTIONARY_LOOKUP,
                                                StrId::STR_BTN_ACT_SELECT_DICTIONARY,
                                                StrId::STR_PULL_PROGRESS_FROM_OTHER_DEVICES,
-                                               StrId::STR_PUSH_PROGRESS_FROM_THIS_DEVICE};
+                                               StrId::STR_PUSH_PROGRESS_FROM_THIS_DEVICE,
+                                               StrId::STR_BTN_ACT_TOGGLE_FRONTLIGHT};
 
   // Prepend the per-button default action to the shared options list.
   auto makeBtnActionOptions = [&](StrId defaultAction) {
@@ -372,6 +375,32 @@ inline void visitSettings(const void* context, SettingVisitor visitor) {
                         StrId::STR_CAT_CONTROLS)
           .withSubmenu(StrId::STR_BTN_POWER)
           .withSelectorActivity());
+  // Touch controls (X4 Pro only). The mode determines whether reader taps and/or
+  // horizontal swipes turn pages; the long Home action is configurable.
+  add(SettingInfo::Enum(StrId::STR_TOUCH_PAGE_TURN, &CrossPointSettings::touchPageTurn,
+                        {StrId::STR_TOUCH_PAGE_OFF, StrId::STR_TOUCH_PAGE_TAP, StrId::STR_TOUCH_PAGE_SWIPE,
+                         StrId::STR_TOUCH_PAGE_INVERTED_TAP},
+                        "touchPageTurn", StrId::STR_CAT_CONTROLS)
+          .withSubcategory(StrId::STR_MENU_TOUCH_CONTROLS)
+          .withDeviceTarget(SettingDeviceTarget::X4PRO)
+          .withSelectorActivity());
+  add(SettingInfo::Enum(StrId::STR_HOME_KEY_LONG_PRESS, &CrossPointSettings::homeKeyLongAction,
+                        {StrId::STR_BTN_ACT_READER_MENU, StrId::STR_BTN_ACT_OPEN_BOOKMARKS,
+                         StrId::STR_BTN_ACT_DICTIONARY_LOOKUP, StrId::STR_BTN_ACT_GO_HOME, StrId::STR_BTN_ACT_IGNORE},
+                        "homeKeyLongAction", StrId::STR_CAT_CONTROLS)
+          .withSubcategory(StrId::STR_MENU_TOUCH_CONTROLS)
+          .withDeviceTarget(SettingDeviceTarget::X4PRO)
+          .withSelectorActivity());
+  // Frontlight quick-panel state: persisted and hidden from the device Settings
+  // screen because the frontlight quick panel is the device UI upstream. Entries
+  // carry no category so every device still round-trips the keys through
+  // settings.json while boards without a light stay inert.
+  add(SettingInfo::Value(StrId::STR_NONE_OPT, &CrossPointSettings::frontlightBrightness, {0, 100, 5},
+                         "frontlightBrightness"));
+  add(SettingInfo::Value(StrId::STR_NONE_OPT, &CrossPointSettings::frontlightWarmth, {0, 100, 5}, "frontlightWarmth"));
+  add(SettingInfo::Toggle(StrId::STR_NONE_OPT, &CrossPointSettings::frontlightOn, "frontlightOn"));
+  add(SettingInfo::Toggle(StrId::STR_NONE_OPT, &CrossPointSettings::frontlightRestoreOnWake,
+                          "frontlightRestoreOnWake"));
   // Tilt page turn (X3-only)
   add(SettingInfo::Toggle(StrId::STR_TILT_PAGE_TURN, &CrossPointSettings::tiltPageTurn, "tiltPageTurn",
                           StrId::STR_CAT_CONTROLS)

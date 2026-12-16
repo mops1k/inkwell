@@ -229,6 +229,11 @@ class GfxRenderer {
   // Screen ops
   int getScreenWidth() const;
   int getScreenHeight() const;
+  // Map a touch point normalized to 0..1 in the panel-native frame (the frame
+  // InputManager reports) into the current logical screen. Clamps to the screen.
+  // Uses the inverse of rotateCoordinates(), so callers hit-test what is drawn in
+  // any supported orientation.
+  void tapToLogical(float nx, float ny, int& x, int& y) const;
   void displayBuffer(HalDisplay::RefreshMode refreshMode = HalDisplay::FAST_REFRESH) const;
   void setNextDisplayRefreshMode(HalDisplay::RefreshMode refreshMode) const;
   // True if a setNextDisplayRefreshMode() override is armed but not yet consumed. Peek only —

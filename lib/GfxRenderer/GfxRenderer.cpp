@@ -216,6 +216,55 @@ static inline void rotateCoordinates(const GfxRenderer::Orientation orientation,
   }
 }
 
+void GfxRenderer::tapToLogical(float nx, float ny, int& x, int& y) const {
+  // Normalize defensively: the controller/driver should already clamp, but a
+  // bad calibration read must never index outside the screen.
+  if (nx < 0.0f) {
+    nx = 0.0f;
+  } else if (nx > 1.0f) {
+    nx = 1.0f;
+  }
+  if (ny < 0.0f) {
+    ny = 0.0f;
+  } else if (ny > 1.0f) {
+    ny = 1.0f;
+  }
+
+  float lx = nx;
+  float ly = ny;
+  switch (getOrientation()) {
+    case Portrait:
+      lx = 1.0f - ny;
+      ly = nx;
+      break;
+    case LandscapeClockwise:
+      lx = 1.0f - nx;
+      ly = 1.0f - ny;
+      break;
+    case PortraitInverted:
+      lx = ny;
+      ly = 1.0f - nx;
+      break;
+    case LandscapeCounterClockwise:
+      break;
+  }
+
+  const int width = getScreenWidth();
+  const int height = getScreenHeight();
+  x = static_cast<int>(lx * width);
+  y = static_cast<int>(ly * height);
+  if (x < 0) {
+    x = 0;
+  } else if (x >= width) {
+    x = width - 1;
+  }
+  if (y < 0) {
+    y = 0;
+  } else if (y >= height) {
+    y = height - 1;
+  }
+}
+
 enum class TextRotation { None, Rotated90CW };
 
 // =============================================================================

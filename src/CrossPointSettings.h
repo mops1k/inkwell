@@ -244,7 +244,13 @@ class CrossPointSettings {
   // X4-only output inversion. X3 remains forced to the light theme until the
   // panel behavior can be validated on physical hardware.
   uint8_t darkMode = DARK_MODE_OFF;
-  uint8_t uiTextSize = 0;   // X3/X4: 0 normal, 1 enlarged, 2 medium.
+#if FREEINK_DEVICE_X4PRO
+  // X4 Pro defaults to the enlarged (~1.2x) interface for finger-sized rows,
+  // buttons and fonts. A stored choice still wins; Normal/Medium stay available.
+  uint8_t uiTextSize = 1;  // 0 normal, 1 enlarged, 2 medium.
+#else
+  uint8_t uiTextSize = 0;  // X3/X4: 0 normal, 1 enlarged, 2 medium.
+#endif
   uint8_t uiFontStyle = 0;  // 0 regular, 1 bold; independent of interface text size.
   // Status bar settings (statusBar, statusBarProgressBar, statusBarProgressBarThickness retained for migration only)
   uint8_t statusBar = FULL;
@@ -361,6 +367,14 @@ class CrossPointSettings {
   uint8_t largeImagePlaceholder = 1;
   // Dithering mode for decoded images (EPUB/JPG/PNG)
   uint8_t imageDithering = IMAGE_DITHER_BAYER;
+  // Frontlight state (X4 Pro and other lit boards). Persisted through
+  // SettingsList.h for web/JSON; the frontlight quick panel owns the device UI.
+  uint8_t frontlightBrightness = 60;
+  uint8_t frontlightWarmth = 50;  // 0 = cool .. 100 = warm
+  uint8_t frontlightOn = 0;
+  // Restore the saved on/off state after a normal boot or wake. Brightness and
+  // warmth are always remembered even when this is disabled.
+  uint8_t frontlightRestoreOnWake = 1;
   // Tilt-based page turning (X3 only — requires QMI8658 IMU)
   uint8_t tiltPageTurn = 0;
   uint8_t tiltDirection = 0;  // left/right, reverse, fore/aft, reverse
@@ -442,8 +456,46 @@ class CrossPointSettings {
     BTN_DICTIONARY_SELECT,
     BTN_KOREADER_PULL,
     BTN_KOREADER_PUSH,
+    BTN_TOGGLE_FRONTLIGHT,
     BUTTON_ACTION_COUNT
   };
+
+  // Default double-Power action for boards that do not persist a startup override.
+  // X4 Pro owns the frontlight toggle out of the box; other boards disable the
+  // double action until the user assigns one.
+#if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO
+  static constexpr uint8_t kDefaultDoublePowerAction = BTN_TOGGLE_FRONTLIGHT;
+#else
+  static constexpr uint8_t kDefaultDoublePowerAction = BTN_DEFAULT;
+#endif
+
+  // Reader page-turn gestures for touch boards (X4 Pro). The mode is applied by
+  // ActivityManager's touch router; tap mode turns pages in the left/right thirds,
+  // swipe mode uses horizontal swipes, and inverted tap swaps the two tap thirds.
+  // Tapping the centre third opens the reader menu in every mode.
+  enum TOUCH_PAGE_TURN {
+    TOUCH_PAGE_OFF = 0,
+    TOUCH_PAGE_TAP,
+    TOUCH_PAGE_SWIPE,
+    TOUCH_PAGE_INVERTED_TAP,
+    TOUCH_PAGE_TURN_COUNT
+  };
+
+  // Action of a long press on the GT911 capacitive Home key. Short remains Home;
+  // reader-scoped actions are no-ops outside a reader.
+  enum HOME_KEY_LONG_ACTION {
+    HOME_LONG_READER_MENU = 0,
+    HOME_LONG_BOOKMARK,
+    HOME_LONG_DICTIONARY,
+    HOME_LONG_HOME,
+    HOME_LONG_DISABLED,
+    HOME_KEY_LONG_ACTION_COUNT
+  };
+
+  // Touch settings (X4 Pro). Persisted through SettingsList.h; hidden from
+  // non-touch boards by the device target there.
+  uint8_t touchPageTurn = TOUCH_PAGE_TAP;
+  uint8_t homeKeyLongAction = HOME_LONG_READER_MENU;
 
   // Short-press actions (default: built-in)
   uint8_t btnShortBack = BTN_DEFAULT;
@@ -454,14 +506,14 @@ class CrossPointSettings {
   uint8_t btnShortPageForward = BTN_DEFAULT;
   uint8_t btnShortPower = BTN_DEFAULT;
 
-  // Double-press actions (default: BTN_DEFAULT = disabled, no disambiguation wait)
+  // Double-press actions (BTN_DEFAULT = disabled, no disambiguation wait)
   uint8_t btnDoubleBack = BTN_DEFAULT;
   uint8_t btnDoubleConfirm = BTN_DEFAULT;
   uint8_t btnDoubleLeft = BTN_PAGE_BACK_10;
   uint8_t btnDoubleRight = BTN_PAGE_FORWARD_10;
   uint8_t btnDoublePageBack = BTN_DEFAULT;
   uint8_t btnDoublePageForward = BTN_DEFAULT;
-  uint8_t btnDoublePower = BTN_DEFAULT;
+  uint8_t btnDoublePower = kDefaultDoublePowerAction;
 
   // Long-press actions (default: built-in)
   uint8_t btnLongBack = BTN_DEFAULT;

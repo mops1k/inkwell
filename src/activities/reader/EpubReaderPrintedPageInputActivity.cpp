@@ -88,6 +88,17 @@ void EpubReaderPrintedPageInputActivity::onExit() {
   Activity::onExit();
 }
 
+bool EpubReaderPrintedPageInputActivity::onTouchTap(const int x, const int y) {
+  (void)x;
+  (void)y;
+  // Tap confirms the page shown. Without this explicit handler the generic Confirm
+  // fallback would also be seen by loop()'s direct mappedInput check, delivering the
+  // same confirmation twice.
+  setResult(PrintedPageResult{std::to_string(value)});
+  finish();
+  return true;
+}
+
 void EpubReaderPrintedPageInputActivity::loop() {
   if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
     ActivityResult result;

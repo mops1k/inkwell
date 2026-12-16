@@ -5,6 +5,8 @@
 #include <BookNameMeta.h>
 #include <CoverPolicy.h>
 #include <GfxRenderer.h>
+#include <HalGPIO.h>
+#include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
 #include <ShelfIndexer.h>
@@ -16,8 +18,14 @@
 #include "../home/BookInfoActivity.h"
 #include "CoverTrace.h"
 #include "CrossPointSettings.h"
+#include "GlobalBookmarkIndex.h"
+#include "KOReaderCredentialStore.h"
 #include "KOReaderDocumentId.h"
+#include "OpdsServerStore.h"
 #include "ReadingStats.h"
+#include "RecentBooksStore.h"
+#include "SdCardFontGlobals.h"
+#include "WifiCredentialStore.h"
 #include "components/UITheme.h"
 #include "components/icons/book.h"
 #include "components/icons/cog.h"
@@ -206,8 +214,15 @@ void ShelfActivity::onEnter() {
     // The cached index is the whole first paint: no scan on entry. Rescanning is
     // an explicit action ("Обновить библиотеку") because a full SD walk on every
     // visit made opening the library take seconds and swallowed the first key.
-  } else {
+  } else if (Storage.ready()) {
     mode_ = Mode::Scanning;
+  } else {
+    // Booted without a card (or the card vanished): this is not an error
+    // screen. Show the shelf's empty state immediately; scanning an unmounted
+    // volume would only log failures on every tick.
+    mode_ = Mode::Grid;
+    applyQuery();
+    refreshPage();
   }
 
   // Drop keys left over from the screen we replaced: the Back that returned here
@@ -437,19 +452,23 @@ void ShelfActivity::render(RenderLock&&) {
     const Rect contentRect = UITheme::getContentRect(renderer, true, true);
     // The subtitle is the active filter: it must be readable at a glance which
     // slice of the library the grid is showing.
-    std::string subtitle;
+    // The top-right label is always the filter entry: tapping the word opens
+    // the filter/sort picker, and the active filter stays visible next to it.
+    std::string subtitle = tr(STR_SHELF_FILTERS);
     if (query_.filter.active()) {
-      subtitle = filterLabel(query_.filter.field);
+      subtitle += ": ";
+      subtitle += filterLabel(query_.filter.field);
       subtitle += ": ";
       subtitle += filterValueLabel(query_.filter.field, query_.filter.value);
-    } else if (!view_.empty()) {
-      // The filter entry is a long press, which no hint bar shows: without this
-      // line nothing on the screen would tell the user the filters exist.
-      subtitle = tr(STR_SHELF_FILTER_HINT);
     }
-    GUI.drawHeader(renderer,
-                   Rect{contentRect.x, contentRect.y + metrics.topPadding, contentRect.width, metrics.headerHeight},
-                   tr(STR_SHELF), subtitle.empty() ? nullptr : subtitle.c_str());
+    const Rect headerRect{contentRect.x, contentRect.y + metrics.topPadding, contentRect.width, metrics.headerHeight};
+    GUI.drawHeader(renderer, headerRect, tr(STR_SHELF), subtitle.c_str());
+    // Right-aligned subtitle sits on the lower part of the header on every
+    // theme; the right half below the battery/clock is a comfortable touch
+    // target without stealing taps from the status row above it.
+    const int subtitleTop = headerRect.y + 40;
+    filterTapRect_ = Rect{headerRect.x + headerRect.width / 2, subtitleTop, headerRect.width / 2,
+                          std::max(0, headerRect.y + headerRect.height - subtitleTop)};
 
     shelfui::PageView page;
     page.pageArea = pageArea_;
@@ -463,7 +482,14 @@ void ShelfActivity::render(RenderLock&&) {
     page.selected = capacity > 0 ? selected_ % capacity : 0;
     page.page = capacity > 0 ? selected_ / capacity : 0;
     page.pageCount = std::max(1, (static_cast<int>(view_.size()) + capacity - 1) / capacity);
-    page.emptyText = view_.empty() && !index_.books.empty() ? tr(STR_NO_FILES_FOUND) : tr(STR_SHELF_EMPTY);
+    if (view_.empty() && !index_.books.empty()) {
+      page.emptyText = tr(STR_NO_FILES_FOUND);
+    } else if (!Storage.ready()) {
+      page.emptyText = tr(STR_SD_CARD_NOT_FOUND);
+      page.emptyHint = tr(STR_SD_INSERT_HINT);
+    } else {
+      page.emptyText = tr(STR_SHELF_EMPTY);
+    }
     page.emptyActionText = emptyActionLabel(emptyAction());
     page.noCoverText = tr(STR_NO_COVER);
     // "Книг: 12, Сортировать по: Серии (по убыв.)" — the footer answers «сколько
@@ -472,6 +498,14 @@ void ShelfActivity::render(RenderLock&&) {
     footerText_ = std::string(tr(STR_BOOKS_COUNT)) + ": " + std::to_string(view_.size()) + ", " +
                   sortRowLabel(query_.sort, query_.descending);
     page.footerText = footerText_.c_str();
+    // The footer's left part (book count + sort order) opens the sort picker;
+    // leave the right-aligned page counter out of the target.
+    char counter[24];
+    std::snprintf(counter, sizeof(counter), "%d/%d", page.page + 1, std::max(1, page.pageCount));
+    const int counterWidth = renderer.getTextWidth(SMALL_FONT_ID, counter);
+    const Rect footer = shelfui::footerRowBounds(pageArea_);
+    const int sortWidth = std::max(0, footer.width - counterWidth - 16);
+    sortTapRect_ = Rect{footer.x, footer.y, sortWidth, footer.height};
     if (shelfView_ == shelfui::ShelfView::List) {
       shelfui::drawShelfListPage(renderer, rowMetrics_, page);
     } else {
@@ -496,10 +530,15 @@ void ShelfActivity::render(RenderLock&&) {
                                     tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT))
             : mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    // Up/Down keep working inside every overlay (they move the highlighted row), so the
-    // side captions stay on screen instead of vanishing: hiding them made the popover
-    // look as if the side buttons did nothing.
-    GUI.drawSideButtonHints(renderer, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+    // On touch boards vertical swipes page the shelf, so the side Up/Down
+    // captions are redundant clutter there; passing empty labels still clears
+    // any previous side-hit regions. Physical side buttons keep working on
+    // devices that have them.
+    if (gpio.hasTouch()) {
+      GUI.drawSideButtonHints(renderer, "", "");
+    } else {
+      GUI.drawSideButtonHints(renderer, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+    }
   } else {
     const char* text = mode_ == Mode::Scanning ? tr(STR_SHELF_SCANNING) : tr(STR_LOADING);
     const int width = renderer.getTextWidth(UI_12_FONT_ID, text);
@@ -507,6 +546,144 @@ void ShelfActivity::render(RenderLock&&) {
   }
 
   renderer.displayBuffer();
+}
+
+bool ShelfActivity::onTouchTap(int x, int y) {
+  // Hit-testing owns the whole screen once it exists: an empty-space tap must not
+  // fall through to ActivityManager's generic "tap = Confirm" fallback.
+  if (mode_ != Mode::Grid) return true;
+
+  if (overlay_ != Overlay::None) {
+    // The pop-up geometry is recorded by render(); before that there is no safe row
+    // to target, but the tap is still consumed by the modal pop-up.
+    const int item = shelfOverlayItemAt(x, y);
+    if (item >= 0) {
+      const Overlay previous = overlay_;
+      menuIndex_ = item;
+      overlay_ = Overlay::None;
+      activateOverlayItem(previous, item);
+    } else {
+      // Tapping the dimmed page outside any pop-up dismisses it (the same
+      // expectation as tapping outside a menu on touch screens). The tap must
+      // not fall through to the grid underneath.
+      overlay_ = Overlay::None;
+      menuIndex_ = 0;
+    }
+    requestUpdate();
+    return true;
+  }
+
+  if (filterTapRect_.width > 0 && filterTapRect_.height > 0 && x >= filterTapRect_.x &&
+      x < filterTapRect_.x + filterTapRect_.width && y >= filterTapRect_.y &&
+      y < filterTapRect_.y + filterTapRect_.height) {
+    openFilters();
+    return true;
+  }
+
+  if (sortTapRect_.width > 0 && sortTapRect_.height > 0 && x >= sortTapRect_.x &&
+      x < sortTapRect_.x + sortTapRect_.width && y >= sortTapRect_.y && y < sortTapRect_.y + sortTapRect_.height) {
+    openSortPicker();
+    return true;
+  }
+
+  // The browse row: tapping a chip is equivalent to focusing it and confirming.
+  const Rect chipsRow = shelfui::chipsRowBounds(pageArea_);
+  if (x >= chipsRow.x && x < chipsRow.x + chipsRow.width && y >= chipsRow.y && y < chipsRow.y + chipsRow.height) {
+    const int chip = shelfChipAt(x, y);
+    if (chip >= 0) {
+      const Chip target = static_cast<Chip>(chip);
+      focusChips(true);
+      chipIndex_ = chip;
+      applyChip(target);
+      requestUpdate();
+    }
+    return true;
+  }
+
+  if (view_.empty()) {
+    // The grid is empty but the screen shows a way out ("Refresh library", "Clear
+    // filter", ...). A tap anywhere on the empty grid runs it, mirroring Confirm.
+    if (emptyAction() != EmptyAction::None) runEmptyAction();
+    return true;
+  }
+
+  const int cell = shelfCellAt(x, y);
+  if (cell >= 0) {
+    if (chipsFocused_) focusChips(false);
+    const int capacity = pageCapacity();
+    const int pageStart = capacity > 0 ? (selected_ / capacity) * capacity : 0;
+    selected_ = pageStart + cell;
+    openBookCard();
+  }
+  return true;
+}
+
+bool ShelfActivity::onTouchLongPress(int x, int y) {
+  if (mode_ != Mode::Grid || overlay_ != Overlay::None) return true;
+  if (view_.empty()) return true;
+
+  // Long-press on a cover/row is the touch equivalent of long Confirm: select
+  // that book and open its menu. The chips row has no long-press action.
+  const int cell = shelfCellAt(x, y);
+  if (cell < 0) return true;
+  if (chipsFocused_) focusChips(false);
+  const int capacity = pageCapacity();
+  const int pageStart = capacity > 0 ? (selected_ / capacity) * capacity : 0;
+  const int target = pageStart + cell;
+  if (target != selected_) moveSelection(target - selected_);
+  overlay_ = Overlay::BookMenu;
+  menuIndex_ = 0;
+  requestUpdate();
+  return true;
+}
+
+bool ShelfActivity::onTouchSwipe(int xStart, int yStart, int xEnd, int yEnd) {
+  if (mode_ != Mode::Grid || overlay_ != Overlay::None || chipsFocused_ || view_.empty()) return true;
+
+  // Swipes page by one whole page, keeping the focus's row/column offset
+  // within the page. Horizontal: left = next, right = previous. Vertical:
+  // up = next, down = previous (natural scrolling direction). ActivityManager
+  // has already claimed the global edge/Home swipes, so only ordinary swipes
+  // reach this point.
+  const int dx = xEnd - xStart;
+  const int dy = yEnd - yStart;
+  const int adx = dx < 0 ? -dx : dx;
+  const int ady = dy < 0 ? -dy : dy;
+  const bool horizontal = adx >= ady;
+  if (horizontal ? dx == 0 : dy == 0) return true;
+
+  const int capacity = pageCapacity();
+  if (capacity <= 0) return true;
+  const int pageCount = (static_cast<int>(view_.size()) + capacity - 1) / capacity;
+  const int currentPage = selected_ / capacity;
+  const int delta = horizontal ? dx : dy;
+  const int targetPage = delta < 0 ? currentPage + 1 : currentPage - 1;
+  if (targetPage < 0 || targetPage >= pageCount) return true;
+  const int target = std::min(static_cast<int>(view_.size()) - 1, targetPage * capacity + selected_ % capacity);
+  if (target != selected_) moveSelection(target - selected_);
+  return true;
+}
+
+int ShelfActivity::shelfCellAt(int x, int y) const {
+  if (shelfView_ == shelfui::ShelfView::List) {
+    return shelfui::listRowIndexAt(rowMetrics_, static_cast<int>(cells_.size()), x, y);
+  }
+  return shelfui::cellIndexAt(metrics_, static_cast<int>(cells_.size()), x, y);
+}
+
+int ShelfActivity::shelfChipAt(int x, int y) const {
+  if (chips_.empty()) return -1;
+  shelfui::ChipsRow row;
+  row.chips = chips_.data();
+  row.count = chips_.size();
+  row.active = chipIndex_;
+  if (chipsFocused_) row.focused = chipIndex_;
+  return shelfui::chipIndexAt(renderer, pageArea_, row, x, y);
+}
+
+int ShelfActivity::shelfOverlayItemAt(int x, int y) const {
+  if (!overlayRectValid_ || overlayRectKind_ != overlay_) return -1;
+  return shelfui::overlayItemAt(overlayGeometry_, static_cast<int>(overlayItems().size()), x, y);
 }
 
 void ShelfActivity::updateLayout() {
@@ -541,7 +718,7 @@ void ShelfActivity::buildChips() {
   chips_.reserve(static_cast<size_t>(Chip::Count));
   for (int i = 0; i < static_cast<int>(Chip::Count); ++i) {
     shelfui::ChipView chip;
-    const int count = kChipFields[i] == shelf::FilterField::None ? static_cast<int>(view_.size())
+    const int count = kChipFields[i] == shelf::FilterField::None ? query_.countVisible(index_, &stats_)
                                                                  : query_.countWith(index_, kChipFields[i], &stats_);
     chip.label = withCount(I18n::getInstance().get(kChipLabels[i]), count);
     chips_.push_back(std::move(chip));
@@ -581,7 +758,52 @@ bool ShelfActivity::focusChips(bool focused) {
   return true;
 }
 
+void ShelfActivity::startRescan() {
+  if (!Storage.ready()) {
+    const bool mounted = Storage.remount();
+    LOG_INF("Shelf", "SD card remount %s", mounted ? "succeeded" : "failed");
+    if (!mounted) {
+      mode_ = Mode::Grid;
+      applyQuery();
+      refreshPage();
+      requestUpdate(true);
+      return;
+    }
+    // The card now carries the user's real settings, state and stores. Reload
+    // them before any screen can save the boot-time defaults over the card.
+    SETTINGS.loadFromFile();
+    APP_STATE.loadFromFile();
+    I18N.loadSettings();
+    KOREADER_STORE.loadFromFile();
+    OPDS_STORE.loadFromFile();
+    WIFI_STORE.loadFromFile();
+    RECENT_BOOKS.loadFromFile();
+    GLOBAL_BOOKMARKS.load();
+    UITheme::getInstance().reload();
+    sdFontSystem.begin(renderer);
+    shelf::LibraryState state;
+    if (stateStore_.load(state)) {
+      query_.filter = state.filter;
+      query_.sort = state.sort;
+      query_.descending = state.descending;
+      shelfView_ = shelfui::shelfViewFromName(state.view);
+      hiddenPaths_ = std::move(state.hiddenPaths);
+    }
+  }
+  mode_ = Mode::Scanning;
+  requestUpdate(true);
+}
+
 void ShelfActivity::rebuildIndex() {
+  if (!Storage.ready()) {
+    // The card is gone between setting Scanning and the scan itself: fall back
+    // to the empty state instead of wiping the index or spinning.
+    mode_ = Mode::Grid;
+    applyQuery();
+    refreshPage();
+    requestUpdate();
+    return;
+  }
   LOG_DBG("Shelf", "rebuilding library index");
   index_ = {};
   shelf::ShelfIndexer indexer(&shelf::readBookMetadataThunk, nullptr, &ShelfCoverService::forgetBookThunk, nullptr);
@@ -791,9 +1013,8 @@ void ShelfActivity::runEmptyAction() {
     case EmptyAction::Rescan:
       // The same explicit full rebuild the menu offers: "refresh" is what the
       // user presses after adding books, and here it is also the way to make an
-      // empty card produce a library.
-      mode_ = Mode::Scanning;
-      requestUpdate(true);
+      // empty card produce a library. Without a card it first retries the mount.
+      startRescan();
       return;
     case EmptyAction::ClearFilter:
       query_.filter.clear();
@@ -866,9 +1087,9 @@ void ShelfActivity::runMenuAction(MenuAction action) {
       // Explicit only, and deliberately a FULL rebuild: "refresh" is what the
       // user presses after adding books or when metadata looks wrong, so every
       // file is re-parsed (series included) instead of trusting cached entries.
-      // Opening the library still never scans.
-      mode_ = Mode::Scanning;
-      requestUpdate(true);
+      // Opening the library still never scans. Without a card this also retries
+      // the mount, which is how a card inserted after boot is picked up.
+      startRescan();
       return;
   }
 }
@@ -1104,6 +1325,17 @@ void ShelfActivity::openFilters() {
   requestUpdate();
 }
 
+void ShelfActivity::openSortPicker() {
+  pendingSort_ = query_.sort;
+  pendingDescending_ = query_.descending;
+  menuIndex_ = 0;
+  for (size_t i = 0; i < shelf::kSortKeyCount; ++i) {
+    if (kSortEntries[i].key == query_.sort) menuIndex_ = static_cast<int>(i);
+  }
+  overlay_ = Overlay::SortFields;
+  requestUpdate();
+}
+
 void ShelfActivity::openFilterValues(shelf::FilterField field) {
   pendingField_ = field;
   filterValues_.clear();
@@ -1174,14 +1406,7 @@ void ShelfActivity::activateOverlayItem(Overlay source, int index) {
       } else {
         // Sort is two steps (field, then direction): stepping into the field list
         // must not apply anything yet, or Cancel would still change the grid.
-        pendingSort_ = query_.sort;
-        pendingDescending_ = query_.descending;
-        menuIndex_ = 0;
-        for (size_t i = 0; i < shelf::kSortKeyCount; ++i) {
-          if (kSortEntries[i].key == query_.sort) menuIndex_ = static_cast<int>(i);
-        }
-        overlay_ = Overlay::SortFields;
-        requestUpdate();
+        openSortPicker();
         return;
       }
       break;

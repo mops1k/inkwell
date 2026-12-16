@@ -17,6 +17,15 @@
 void SdFirmwareUpdateActivity::onEnter() {
   Activity::onEnter();
   LOG_INF("FW", "SdFirmwareUpdateActivity build=%s %s recovery=%d", __DATE__, __TIME__, recoveryMode ? 1 : 0);
+  if (!Storage.ready()) {
+    // No card: there is no firmware to pick and no flash write is possible.
+    // Show the reason instead of an empty picker; recovery mode can retry the
+    // mount once a card is inserted.
+    state = State::FAILED;
+    errorMessage = tr(STR_SD_CARD_NOT_FOUND);
+    requestUpdate();
+    return;
+  }
   if (!firmwarePath.empty()) {
     // Pre-selected path: skip picker and go straight to validation.
     {
@@ -181,9 +190,14 @@ void SdFirmwareUpdateActivity::performUpdate() {
 
 void SdFirmwareUpdateActivity::loop() {
   if (state == State::FAILED) {
-    if (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
-        mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
+    if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+      // Back always has a way out, including recovery mode with no card.
+      finish();
+      return;
+    }
+    if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
       if (recoveryMode) {
+        if (!Storage.remount()) return;  // still no card: stay on the message
         state = State::PICKING;
         launchPicker();
         return;

@@ -1,0 +1,672 @@
+--- hw/display/meson.build
++++ hw/display/meson.build
+@@ -32,6 +32,7 @@ system_ss.add(when: 'CONFIG_CG3', if_true: files('cg3.c'))
+ system_ss.add(when: 'CONFIG_MACFB', if_true: files('macfb.c'))
+ system_ss.add(when: 'CONFIG_NEXTCUBE', if_true: files('next-fb.c'))
+ system_ss.add(when: 'CONFIG_ESP_RGB', if_true: files('esp_rgb.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('xteink_x4pro_panel.c'))
+ 
+ system_ss.add(when: 'CONFIG_VGA', if_true: files('vga.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-dmabuf.c'))
+new file mode 100644
+--- /dev/null
++++ hw/display/xteink_x4pro_panel.c
+@@ -0,0 +1,549 @@
++/*
++ * Xteink X4 Pro e-paper panel (SSD1677, 800x480) on GPSPI2.
++ *
++ * The firmware (FreeInk Ssd1677Driver) writes the full BW and RED RAM planes
++ * and then issues DISPLAY_UPDATE_CTRL2 + MASTER_ACTIVATION. BUSY is active high
++ * and completion is signalled by its falling edge, which the driver waits for
++ * with a GPIO interrupt (or by polling). This model captures the RAM writes in
++ * arrival order while a full-screen window is open, emits one 32-byte-header
++ * frame record per display activation, and drives the BUSY line high for the
++ * duration of the refresh. A 4-level grayscale activation (custom LUT 0xCC or
++ * factory 0xC7) composes the screen planes from the BW/RED code pair so the
++ * dump shows the anti-aliased page the panel actually displays.
++ *
++ * Copyright (c) 2026 xteink-shelf fork
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "chardev/char-fe.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "hw/ssi/ssi.h"
++#include "hw/display/xteink_x4pro_panel.h"
++#include "qemu/error-report.h"
++
++#define X4PANEL_CMD_SOFT_RESET          0x12
++#define X4PANEL_CMD_MASTER_ACTIVATION   0x20
++#define X4PANEL_CMD_UPDATE_CTRL2        0x22
++#define X4PANEL_CMD_WRITE_RAM_BW        0x24
++#define X4PANEL_CMD_WRITE_RAM_RED       0x26
++#define X4PANEL_CMD_AUTO_WRITE_BW       0x46
++#define X4PANEL_CMD_AUTO_WRITE_RED      0x47
++#define X4PANEL_CMD_DEEP_SLEEP          0x10
++
++#define X4PANEL_UPDATE_MODE_POWER_ON    (1u << 7)
++#define X4PANEL_UPDATE_MODE_DISPLAY     (1u << 4)
++#define X4PANEL_UPDATE_MODE_DISPLAY_ALT (1u << 2)
++
++#define X4PANEL_BUSY_PON_MS     20
++#define X4PANEL_BUSY_REFRESH_MS 250
++
++static bool xteink_x4pro_panel_env_flag(const char *name)
++{
++    const char *value = getenv(name);
++
++    return value && *value && strcmp(value, "0") != 0;
++}
++
++static uint32_t xteink_x4pro_panel_env_ms(const char *name, uint32_t def)
++{
++    const char *value = getenv(name);
++    char *end = NULL;
++    unsigned long ms;
++
++    if (!value || !*value) {
++        return def;
++    }
++    ms = strtoul(value, &end, 0);
++    if (end == value || *end != '\0') {
++        info_report("[X4PANEL] ignoring %s=\"%s\": not a number", name, value);
++        return def;
++    }
++    return (uint32_t)ms;
++}
++
++static bool xteink_x4pro_panel_window_full(XteinkX4ProPanelState *s)
++{
++    uint32_t xlo = MIN(s->x_start, s->x_end);
++    uint32_t xhi = MAX(s->x_start, s->x_end);
++    uint32_t ylo = MIN(s->y_start, s->y_end);
++    uint32_t yhi = MAX(s->y_start, s->y_end);
++
++    return (xhi - xlo + 1) == XTEINK_X4PRO_PANEL_WIDTH &&
++           (yhi - ylo + 1) == XTEINK_X4PRO_PANEL_HEIGHT;
++}
++
++static void xteink_x4pro_panel_clear_runtime(XteinkX4ProPanelState *s)
++{
++    int i;
++
++    timer_del(s->busy_timer);
++    s->busy = false;
++    qemu_set_irq(s->busy_line, 0);
++
++    s->cmd = 0;
++    s->data_entry = 0;
++    s->param_pos = 0;
++    s->x_start = 0;
++    s->x_end = 0;
++    s->y_start = 0;
++    s->y_end = 0;
++    s->update_ctrl2 = 0;
++    s->capture_plane = -1;
++    s->data_bytes = 0;
++
++    for (i = 0; i < XTEINK_X4PRO_PANEL_PLANES; i++) {
++        /* RAM planes reset to white (1 = white in BW coding); the composed
++         * screen starts as blank paper (level 0 = both screen bits 0). */
++        memset(s->plane[i],
++               i < XTEINK_X4PRO_PANEL_PLANE_SCREEN_MSB ? 0xff : 0x00,
++               XTEINK_X4PRO_PANEL_PLANE_SIZE);
++        s->plane_len[i] = 0;
++        s->have_frame[i] = false;
++    }
++    s->frame_gray4 = false;
++}
++
++/* Update-control-2 values that select a 4-level grayscale waveform.
++ *
++ * Ssd1677Driver::displayGray() uses a custom-LUT refresh with CTRL2 = 0xCC
++ * (0xCF when also powering off) or the factory absolute sequence 0xC7. Normal
++ * BW sequences are 0x34/0x1C/0x14 (plus 0xC0 power-on and 0x03 power-off) and
++ * the X4 vendor overrides 0xF7/0xFC/0xD7 — none collide after masking the two
++ * low power/clock-off bits. Factory mode encodes every pixel absolutely,
++ * while the custom-LUT pass only nudges the BW picture underneath (code 0
++ * leaves the previous screen pixel untouched). */
++static bool xteink_x4pro_panel_ctrl2_gray4(uint8_t ctrl2)
++{
++    uint8_t mode = ctrl2 & (uint8_t)~0x03u;
++
++    return mode == 0xCC || mode == 0xC4;
++}
++
++static bool xteink_x4pro_panel_ctrl2_factory_gray(uint8_t ctrl2)
++{
++    return (ctrl2 & (uint8_t)~0x03u) == 0xC4;
++}
++
++/* Compose the 4-level screen from the RAM pair.
++ *
++ * BW refresh: the new picture is in BW RAM (0x24), 1 = white; the whole screen
++ * becomes that picture (black = level 3, white = level 0).
++ *
++ * Grayscale refresh: BW RAM holds the LSB code, RED RAM the MSB code, where a
++ * 1 bit selects ink. Code (MSB,LSB):
++ *   00 -> paper/white (factory) or leave previous pixel (differential)
++ *   10 -> light gray (level 1)
++ *   01 -> dark gray  (level 2)
++ *   11 -> black      (level 3)
++ */
++static void xteink_x4pro_panel_update_screen(XteinkX4ProPanelState *s)
++{
++    const uint8_t *bw = s->plane[XTEINK_X4PRO_PANEL_PLANE_BW];
++    const uint8_t *red = s->plane[XTEINK_X4PRO_PANEL_PLANE_RED];
++    uint8_t *scr_msb = s->plane[XTEINK_X4PRO_PANEL_PLANE_SCREEN_MSB];
++    uint8_t *scr_lsb = s->plane[XTEINK_X4PRO_PANEL_PLANE_SCREEN_LSB];
++    bool gray4 = xteink_x4pro_panel_ctrl2_gray4(s->update_ctrl2);
++    bool factory = xteink_x4pro_panel_ctrl2_factory_gray(s->update_ctrl2);
++    uint32_t i;
++
++    s->frame_gray4 = gray4;
++
++    if (!gray4) {
++        for (i = 0; i < XTEINK_X4PRO_PANEL_PLANE_SIZE; i++) {
++            /* White -> level 0, black -> level 3. */
++            uint8_t ink = (uint8_t)~bw[i];
++
++            scr_msb[i] = ink;
++            scr_lsb[i] = ink;
++        }
++        return;
++    }
++
++    if (factory) {
++        /* Absolute 4-level pass: code 00 is paper (level 0) as well. */
++        for (i = 0; i < XTEINK_X4PRO_PANEL_PLANE_SIZE; i++) {
++            uint8_t msb = red[i];
++            uint8_t lsb = bw[i];
++            uint8_t out_msb = 0;
++            uint8_t out_lsb = 0;
++            int bit;
++
++            if (!msb && !lsb) {
++                scr_msb[i] = 0;
++                scr_lsb[i] = 0;
++                continue;
++            }
++            for (bit = 7; bit >= 0; bit--) {
++                unsigned code = (((msb >> bit) & 1u) << 1) |
++                                ((lsb >> bit) & 1u);
++                unsigned level;
++
++                if (code == 0) {
++                    continue;
++                }
++                level = (code == 2) ? 1 : (code == 1) ? 2 : 3;
++                if (level & 2) {
++                    out_msb |= (uint8_t)(1u << bit);
++                }
++                if (level & 1) {
++                    out_lsb |= (uint8_t)(1u << bit);
++                }
++            }
++            scr_msb[i] = out_msb;
++            scr_lsb[i] = out_lsb;
++        }
++        return;
++    }
++
++    /* Differential grayscale pass: (0,0) leaves the BW picture underneath. */
++    for (i = 0; i < XTEINK_X4PRO_PANEL_PLANE_SIZE; i++) {
++        uint8_t msb = red[i];
++        uint8_t lsb = bw[i];
++        uint8_t out_msb, out_lsb;
++        int bit;
++
++        if (!msb && !lsb) {
++            continue;   /* code (0,0) everywhere in this byte */
++        }
++        out_msb = scr_msb[i];
++        out_lsb = scr_lsb[i];
++        for (bit = 7; bit >= 0; bit--) {
++            unsigned code = (((msb >> bit) & 1u) << 1) |
++                            ((lsb >> bit) & 1u);
++            unsigned level;
++
++            if (code == 0) {
++                continue;
++            }
++            level = (code == 2) ? 1 : (code == 1) ? 2 : 3;
++            if (level & 2) {
++                out_msb |= (uint8_t)(1u << bit);
++            } else {
++                out_msb &= (uint8_t)~(1u << bit);
++            }
++            if (level & 1) {
++                out_lsb |= (uint8_t)(1u << bit);
++            } else {
++                out_lsb &= (uint8_t)~(1u << bit);
++            }
++        }
++        scr_msb[i] = out_msb;
++        scr_lsb[i] = out_lsb;
++    }
++}
++
++static void xteink_x4pro_panel_busy_timer(void *opaque)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(opaque);
++
++    s->busy = false;
++    qemu_set_irq(s->busy_line, 0);
++}
++
++static void xteink_x4pro_panel_set_busy(XteinkX4ProPanelState *s, uint32_t ms,
++                                        const char *what)
++{
++    s->busy = true;
++    qemu_set_irq(s->busy_line, 1);
++    if (s->trace_commands) {
++        info_report("[X4PANEL] BUSY high (%s, %u ms) at %" PRId64 " ms",
++                    what, ms, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
++    }
++    timer_mod(s->busy_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ms);
++}
++
++static void xteink_x4pro_panel_dump_frame(XteinkX4ProPanelState *s)
++{
++    uint8_t header[XTEINK_X4PRO_FRAME_HDR_WORDS * sizeof(uint32_t)];
++    const uint32_t words[XTEINK_X4PRO_FRAME_HDR_WORDS] = {
++        XTEINK_X4PRO_FRAME_MAGIC,
++        XTEINK_X4PRO_FRAME_VERSION,
++        XTEINK_X4PRO_PANEL_WIDTH,
++        XTEINK_X4PRO_PANEL_HEIGHT,
++        XTEINK_X4PRO_PANEL_STRIDE,
++        XTEINK_X4PRO_PANEL_PLANES,
++        s->frame_gray4 ? XTEINK_X4PRO_FRAME_FLAG_GRAY4 : 0,
++        s->frames,
++    };
++    int i;
++
++    if (!s->have_frame[0]) {
++        return;
++    }
++    if (!qemu_chr_fe_backend_connected(&s->chr)) {
++        s->frames++;
++        return;
++    }
++
++    for (i = 0; i < XTEINK_X4PRO_FRAME_HDR_WORDS; i++) {
++        stl_le_p(header + i * sizeof(uint32_t), words[i]);
++    }
++    qemu_chr_fe_write_all(&s->chr, header, sizeof(header));
++    for (i = 0; i < XTEINK_X4PRO_PANEL_PLANES; i++) {
++        qemu_chr_fe_write_all(&s->chr, s->plane[i],
++                              XTEINK_X4PRO_PANEL_PLANE_SIZE);
++    }
++
++    if (s->trace_commands) {
++        info_report("[X4PANEL] frame #%u dumped (%dx%d, %u bytes/plane, %s) at %"
++                    PRId64 " ms", s->frames, XTEINK_X4PRO_PANEL_WIDTH,
++                    XTEINK_X4PRO_PANEL_HEIGHT,
++                    XTEINK_X4PRO_PANEL_PLANE_SIZE,
++                    s->frame_gray4 ? "4-level gray" : "1-bit BW",
++                    qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
++    }
++    s->frames++;
++}
++
++static void xteink_x4pro_panel_command(XteinkX4ProPanelState *s, uint8_t cmd)
++{
++    s->cmd = cmd;
++    s->param_pos = 0;
++
++    /* Any command ends a RAM payload stream. */
++    s->capture_plane = -1;
++
++    if (s->trace_commands && s->commands < 4000) {
++        info_report("[X4PANEL] cmd 0x%02x (#%u)", cmd, s->commands);
++    }
++    s->commands++;
++
++    switch (cmd) {
++    case X4PANEL_CMD_SOFT_RESET:
++        xteink_x4pro_panel_clear_runtime(s);
++        s->cmd = cmd;
++        xteink_x4pro_panel_set_busy(s, X4PANEL_BUSY_PON_MS, "soft-reset");
++        break;
++    case X4PANEL_CMD_WRITE_RAM_BW:
++    case X4PANEL_CMD_WRITE_RAM_RED:
++        if (xteink_x4pro_panel_window_full(s)) {
++            int plane = (cmd == X4PANEL_CMD_WRITE_RAM_BW) ? 0 : 1;
++
++            s->capture_plane = plane;
++            s->plane_len[plane] = 0;
++            s->have_frame[plane] = false;
++        }
++        break;
++    case X4PANEL_CMD_UPDATE_CTRL2:
++        s->update_ctrl2 = 0;
++        break;
++    case X4PANEL_CMD_AUTO_WRITE_BW:
++    case X4PANEL_CMD_AUTO_WRITE_RED:
++        xteink_x4pro_panel_set_busy(s, X4PANEL_BUSY_PON_MS, "auto-write");
++        break;
++    case X4PANEL_CMD_MASTER_ACTIVATION:
++        if (s->update_ctrl2 & (X4PANEL_UPDATE_MODE_DISPLAY |
++                               X4PANEL_UPDATE_MODE_DISPLAY_ALT)) {
++            xteink_x4pro_panel_update_screen(s);
++            xteink_x4pro_panel_dump_frame(s);
++        }
++        xteink_x4pro_panel_set_busy(s, s->busy_ms_refresh, "refresh");
++        break;
++    case X4PANEL_CMD_DEEP_SLEEP:
++        xteink_x4pro_panel_set_busy(s, 5, "deep-sleep");
++        break;
++    default:
++        break;
++    }
++}
++
++static void xteink_x4pro_panel_data(XteinkX4ProPanelState *s, uint8_t byte)
++{
++    s->data_bytes++;
++
++    switch (s->cmd) {
++    case 0x44:  /* SET_RAM_X_RANGE: 16-bit start, 16-bit end */
++        if (s->param_pos == 0) {
++            s->x_start = byte;
++        } else if (s->param_pos == 1) {
++            s->x_start |= (uint16_t)byte << 8;
++        } else if (s->param_pos == 2) {
++            s->x_end = byte;
++        } else if (s->param_pos == 3) {
++            s->x_end |= (uint16_t)byte << 8;
++        }
++        s->param_pos++;
++        break;
++    case 0x45:  /* SET_RAM_Y_RANGE: 16-bit start, 16-bit end */
++        if (s->param_pos == 0) {
++            s->y_start = byte;
++        } else if (s->param_pos == 1) {
++            s->y_start |= (uint16_t)byte << 8;
++        } else if (s->param_pos == 2) {
++            s->y_end = byte;
++        } else if (s->param_pos == 3) {
++            s->y_end |= (uint16_t)byte << 8;
++        }
++        s->param_pos++;
++        break;
++    case 0x11:  /* DATA_ENTRY_MODE */
++        if (s->param_pos == 0) {
++            s->data_entry = byte;
++        }
++        s->param_pos++;
++        break;
++    case X4PANEL_CMD_UPDATE_CTRL2:
++        if (s->param_pos == 0) {
++            s->update_ctrl2 = byte;
++        }
++        s->param_pos++;
++        break;
++    case 0x4e:  /* SET_RAM_X_COUNTER (2 bytes) */
++    case 0x4f:  /* SET_RAM_Y_COUNTER (2 bytes) */
++        s->param_pos++;
++        break;
++    case X4PANEL_CMD_WRITE_RAM_BW:
++    case X4PANEL_CMD_WRITE_RAM_RED:
++        if (s->capture_plane >= 0) {
++            int plane = s->capture_plane;
++
++            if (s->plane_len[plane] < XTEINK_X4PRO_PANEL_PLANE_SIZE) {
++                s->plane[plane][s->plane_len[plane]++] = byte;
++            }
++            if (s->plane_len[plane] == XTEINK_X4PRO_PANEL_PLANE_SIZE) {
++                s->have_frame[plane] = true;
++                if (s->trace_commands) {
++                    info_report("[X4PANEL] full %s plane captured",
++                                plane == 0 ? "BW" : "RED");
++                }
++            }
++        }
++        break;
++    default:
++        break;
++    }
++
++    if (s->trace_bytes && s->data_bytes < 2000) {
++        info_report("[X4PANEL] data 0x%02x cmd=0x%02x dc=%d cs=%d",
++                    byte, s->cmd, s->dc, s->cs);
++    }
++}
++
++static uint32_t xteink_x4pro_panel_transfer(SSIPeripheral *dev, uint32_t val)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(dev);
++    uint8_t byte = val & 0xff;
++
++    if (s->dc == 0) {
++        xteink_x4pro_panel_command(s, byte);
++    } else {
++        xteink_x4pro_panel_data(s, byte);
++    }
++
++    /* The SSD1677 write-only pin does not drive MISO. */
++    return 0;
++}
++
++static int xteink_x4pro_panel_set_cs(SSIPeripheral *dev, bool select)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(dev);
++
++    s->cs = select;
++    return 0;
++}
++
++static void xteink_x4pro_panel_dc_handler(void *opaque, int n, int level)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(opaque);
++
++    s->dc = !!level;
++}
++
++static void xteink_x4pro_panel_rst_handler(void *opaque, int n, int level)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(opaque);
++
++    if (!level && s->rst) {
++        xteink_x4pro_panel_clear_runtime(s);
++    }
++    s->rst = !!level;
++}
++
++static void xteink_x4pro_panel_realize(SSIPeripheral *dev, Error **errp)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(dev);
++    int i;
++
++    qdev_init_gpio_in_named(DEVICE(dev), xteink_x4pro_panel_dc_handler,
++                            XTEINK_X4PRO_PANEL_GPIO_DC, 1);
++    qdev_init_gpio_in_named(DEVICE(dev), xteink_x4pro_panel_rst_handler,
++                            XTEINK_X4PRO_PANEL_GPIO_RST, 1);
++    qdev_init_gpio_out_named(DEVICE(dev), &s->busy_line,
++                             XTEINK_X4PRO_PANEL_GPIO_BUSY, 1);
++
++    for (i = 0; i < XTEINK_X4PRO_PANEL_PLANES; i++) {
++        s->plane[i] = g_malloc0(XTEINK_X4PRO_PANEL_PLANE_SIZE);
++    }
++    s->busy_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
++                                 xteink_x4pro_panel_busy_timer, s);
++    s->trace_commands = xteink_x4pro_panel_env_flag("XTEINK_X4PRO_PANEL_TRACE");
++    s->trace_bytes = xteink_x4pro_panel_env_flag("XTEINK_X4PRO_PANEL_TRACE_BYTES");
++    s->busy_ms_refresh = xteink_x4pro_panel_env_ms("XTEINK_X4PRO_PANEL_BUSY_MS",
++                                                   X4PANEL_BUSY_REFRESH_MS);
++    s->frames = 0;
++    s->commands = 0;
++    s->dc = 1;
++    s->rst = 1;
++    s->cs = true;
++    s->busy = false;
++    xteink_x4pro_panel_clear_runtime(s);
++    qemu_set_irq(s->busy_line, 0);
++}
++
++static void xteink_x4pro_panel_unrealize(DeviceState *dev)
++{
++    XteinkX4ProPanelState *s = XTEINK_X4PRO_PANEL(dev);
++    int i;
++
++    timer_free(s->busy_timer);
++    for (i = 0; i < XTEINK_X4PRO_PANEL_PLANES; i++) {
++        g_free(s->plane[i]);
++        s->plane[i] = NULL;
++    }
++}
++
++static Property xteink_x4pro_panel_properties[] = {
++    DEFINE_PROP_CHR("chardev", XteinkX4ProPanelState, chr),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void xteink_x4pro_panel_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = xteink_x4pro_panel_realize;
++    k->transfer = xteink_x4pro_panel_transfer;
++    k->set_cs = xteink_x4pro_panel_set_cs;
++    k->cs_polarity = SSI_CS_LOW;
++
++    dc->unrealize = xteink_x4pro_panel_unrealize;
++    device_class_set_props(dc, xteink_x4pro_panel_properties);
++    dc->desc = "Xteink X4 Pro e-paper panel (SSD1677, 800x480)";
++}
++
++static const TypeInfo xteink_x4pro_panel_info = {
++    .name = TYPE_XTEINK_X4PRO_PANEL,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(XteinkX4ProPanelState),
++    .class_init = xteink_x4pro_panel_class_init,
++};
++
++static void xteink_x4pro_panel_register_types(void)
++{
++    type_register_static(&xteink_x4pro_panel_info);
++}
++
++type_init(xteink_x4pro_panel_register_types)
+new file mode 100644
+--- /dev/null
++++ include/hw/display/xteink_x4pro_panel.h
+@@ -0,0 +1,105 @@
++/*
++ * Xteink X4 Pro e-paper panel (SSD1677, 800x480), modelled as an SSI
++ * peripheral.
++ *
++ * The panel is write-only from the MCU: the firmware talks to it over GPSPI2
++ * with GPIO-driven CS/DC/RST and waits for the active-high BUSY line. This
++ * model captures the two 1-bit RAM planes (BW and RED) written through the
++ * SSD1677 RAM-write commands and emits one 800x480 frame record per
++ * MASTER_ACTIVATION, so tools/qemu/x4pro-frame.py can prove what was painted.
++ *
++ * A 4-level grayscale pass writes the LSB plane to BW RAM and the MSB plane to
++ * RED RAM, then activates a custom-LUT (0xCC) or factory (0xC7) sequence. The
++ * record also carries the composed screen (2 bits per pixel), so a reader page
++ * rendered with anti-aliasing can be inspected as the panel shows it instead of
++ * as the gray code stored in RAM.
++ *
++ * Copyright (c) 2026 xteink-shelf fork
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/ssi/ssi.h"
++#include "hw/hw.h"
++
++#define TYPE_XTEINK_X4PRO_PANEL "ssi.xteink.x4pro_panel"
++#define XTEINK_X4PRO_PANEL(obj) \
++    OBJECT_CHECK(XteinkX4ProPanelState, (obj), TYPE_XTEINK_X4PRO_PANEL)
++
++#define XTEINK_X4PRO_PANEL_WIDTH        800
++#define XTEINK_X4PRO_PANEL_HEIGHT       480
++#define XTEINK_X4PRO_PANEL_STRIDE       (XTEINK_X4PRO_PANEL_WIDTH / 8)
++#define XTEINK_X4PRO_PANEL_PLANE_SIZE   \
++    (XTEINK_X4PRO_PANEL_STRIDE * XTEINK_X4PRO_PANEL_HEIGHT)
++
++/* Plane order: the two controller RAMs as received, then the composed screen
++ * pair (level = 2*MSB + LSB: 0 paper, 1 light gray, 2 dark gray, 3 black). */
++#define XTEINK_X4PRO_PANEL_PLANE_BW         0
++#define XTEINK_X4PRO_PANEL_PLANE_RED        1
++#define XTEINK_X4PRO_PANEL_PLANE_SCREEN_MSB 2
++#define XTEINK_X4PRO_PANEL_PLANE_SCREEN_LSB 3
++#define XTEINK_X4PRO_PANEL_PLANES           4
++
++/* Named GPIO lines, matching the C3 panel model's convention. */
++#define XTEINK_X4PRO_PANEL_GPIO_DC      "dc"
++#define XTEINK_X4PRO_PANEL_GPIO_RST     "rst"
++#define XTEINK_X4PRO_PANEL_GPIO_BUSY    "busy"
++
++/* Frame record written to the optional chardev:
++ *   u32 magic | u32 version | u32 width | u32 height | u32 stride |
++ *   u32 planes | u32 flags | u32 index
++ * followed by `planes` planes of stride*height bytes (version 2: four planes,
++ * see the plane order above; version 1 had only BW and RED). In the RAM planes
++ * a 1 bit is white, matching the SSD1677 BW picture coding; in a grayscale pass
++ * BW holds the LSB and RED the MSB code, where a 1 bit selects ink.
++ */
++#define XTEINK_X4PRO_FRAME_MAGIC        0x4E503458u  /* "X4PN" */
++#define XTEINK_X4PRO_FRAME_VERSION      2u
++#define XTEINK_X4PRO_FRAME_HDR_WORDS    8
++
++/* Record flags. Rows in this panel are already stored top-down (no flag 0x1). */
++#define XTEINK_X4PRO_FRAME_FLAG_GRAY4   0x2u  /* refresh was a grayscale pass */
++
++typedef struct XteinkX4ProPanelState {
++    SSIPeripheral parent_obj;
++
++    MemoryRegion iomem;
++
++    CharBackend chr;
++    qemu_irq busy_line;
++    QEMUTimer *busy_timer;
++    bool busy;
++
++    /* Control lines from the GPIO matrix. */
++    int dc;
++    int rst;
++    int cs;
++
++    /* SSD1677 register state needed by the frame capture. */
++    uint8_t cmd;
++    uint8_t data_entry;
++    uint32_t param_pos;
++    uint16_t x_start, x_end;
++    uint16_t y_start, y_end;
++    uint8_t update_ctrl2;
++
++    /* Current frame capture per plane: the first two receive RAM writes, the
++     * last two hold the composed screen across refreshes. */
++    uint8_t *plane[XTEINK_X4PRO_PANEL_PLANES];
++    uint32_t plane_len[XTEINK_X4PRO_PANEL_PLANES];
++    bool have_frame[XTEINK_X4PRO_PANEL_PLANES];
++    int capture_plane;
++    bool frame_gray4;
++
++    uint32_t frames;
++    uint32_t commands;
++    uint32_t data_bytes;
++    bool trace_commands;
++    bool trace_bytes;
++    uint32_t busy_ms_refresh;
++} XteinkX4ProPanelState;

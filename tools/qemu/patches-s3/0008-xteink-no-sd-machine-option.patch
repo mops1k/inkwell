@@ -1,0 +1,110 @@
+--- hw/xtensa/esp32s3.c
++++ hw/xtensa/esp32s3.c
+@@ -11,6 +11,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
++#include "qemu/timer.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "qemu/memalign.h"
+@@ -416,27 +417,6 @@
+                                 qdev_get_gpio_in_named(psram, SSI_GPIO_CS, 0));
+ }
+ 
+-static void esp32s3_machine_init_sd(Esp32s3SocState* ss, bool no_card)
+-{
+-    DriveInfo *dinfo;
+-    if (no_card) {
+-        /* -machine esp32s3,xteink-no-sd=on: leave the SDMMC bus empty. */
+-        return;
+-    }
+-    dinfo = drive_get(IF_SD, 0, 0);
+-    if (dinfo) {
+-        DeviceState *card;
+-
+-        card = qdev_new(TYPE_SD_CARD);
+-        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+-                                &error_fatal);
+-        /* See the comment on not using sysbus-default in esp32_machine_init_i2c */
+-        DeviceState *sdmmc = DEVICE(&ss->sdmmc);
+-        SDBus* sd_bus = SD_BUS(qdev_get_child_bus(sdmmc, "sd-bus"));
+-        qdev_realize_and_unref(card, BUS(sd_bus), &error_fatal);
+-    }
+-}
+-
+ struct Esp32s3MachineState {
+     MachineState parent;
+ 
+@@ -449,6 +429,11 @@
+     DeviceState *touch;
+     bool psram_octal;
+     bool no_sd_card;
++    /* XTEINK_SD_INSERT_MS=N defers attaching the -drive if=sd card by N real
++     * milliseconds so a card inserted after boot can be picked up by remount. */
++    QEMUTimer *sd_insert_timer;
++    BusState *sd_insert_bus;
++    DeviceState *sd_insert_card;
+     /* Optional board wiring: chardev IDs from -machine esp32s3,xteink-panel=...
+      * and xteink-touch=... */
+     char *panel_chr_id;
+@@ -743,6 +728,50 @@
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(Esp32s3MachineState, ESP32S3_MACHINE)
+ 
++static void esp32s3_insert_sd_card(void *opaque)
++{
++    Esp32s3MachineState *ms = ESP32S3_MACHINE(opaque);
++    DeviceState *card = ms->sd_insert_card;
++
++    ms->sd_insert_card = NULL;
++    qdev_realize_and_unref(card, ms->sd_insert_bus, &error_fatal);
++    timer_free(ms->sd_insert_timer);
++    ms->sd_insert_timer = NULL;
++}
++
++static void esp32s3_machine_init_sd(Esp32s3MachineState *ms)
++{
++    DriveInfo *dinfo;
++
++    if (ms->no_sd_card) {
++        /* -machine esp32s3,xteink-no-sd=on: leave the SDMMC bus empty. */
++        return;
++    }
++    dinfo = drive_get(IF_SD, 0, 0);
++    if (!dinfo) {
++        return;
++    }
++    DeviceState *sdmmc = DEVICE(&ms->esp32s3.sdmmc);
++    BusState *sd_bus = qdev_get_child_bus(sdmmc, "sd-bus");
++    const char *insert_env = getenv("XTEINK_SD_INSERT_MS");
++    unsigned long insert_ms = insert_env && *insert_env ? strtoul(insert_env, NULL, 0) : 0;
++    DeviceState *card = qdev_new(TYPE_SD_CARD);
++    qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
++    if (insert_ms > 0) {
++        /* Keep the card object (and its drive attachment) alive but off the
++         * SDMMC bus until the insertion timer fires. */
++        ms->sd_insert_card = card;
++        ms->sd_insert_bus = sd_bus;
++        ms->sd_insert_timer = timer_new_ms(QEMU_CLOCK_REALTIME, esp32s3_insert_sd_card, ms);
++        timer_mod(ms->sd_insert_timer,
++                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + insert_ms);
++        info_report("[X4SD] card insertion scheduled after %lu ms", insert_ms);
++        return;
++    }
++    qdev_realize_and_unref(card, sd_bus, &error_fatal);
++}
++
++
+ // -----------------------------------------------
+ 
+ static void esp32s3_soc_add_unimp_device(MemoryRegion *dest, const char* name, hwaddr dport_base_addr, size_t size)
+@@ -1137,7 +1166,7 @@
+             sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 0), 1);
+     }
+ 
+-    esp32s3_machine_init_sd(ss, ms->no_sd_card);
++    esp32s3_machine_init_sd(ms);
+ 
+     /* Need MMU initialized prior to ELF loading,
+      * so that ELF gets loaded into virtual addresses

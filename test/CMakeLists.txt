@@ -112,6 +112,11 @@ add_subdirectory(sd_font_metadata)
 
 add_subdirectory(tab_bar_layout)
 
+# Touch UI helpers (plan p_e11b644fdbd5, stage F3): gesture mapping and layout hit math.
+add_subdirectory(touch_gesture_mapping)
+add_subdirectory(list_layout)
+add_subdirectory(slider_view)
+
 add_subdirectory(reader_refresh_cycle)
 
 add_subdirectory(ui_text_size)
@@ -125,6 +130,7 @@ add_subdirectory(fb2_sync_position)
 add_subdirectory(power_buttons)
 
 add_subdirectory(hal_file_lifecycle)
+add_subdirectory(no_sd_storage)
 add_subdirectory(panic_snapshot)
 
 # Shelf index (plan p_e2f3b165ca94, phase Ф1): real EPUB/FB2/XTC metadata over

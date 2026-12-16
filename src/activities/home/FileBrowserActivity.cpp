@@ -388,6 +388,7 @@ void FileBrowserActivity::loop() {
 }
 
 std::string getFileName(std::string filename) {
+  if (filename.empty()) return filename;
   if (filename.back() == '/') {
     filename.pop_back();
     if (!UITheme::getInstance().getTheme().showsFileIcons()) {
@@ -439,7 +440,8 @@ void FileBrowserActivity::render(RenderLock&&) {
   // Front buttons
   const char* backLabel = (basepath == "/") ? (mode == Mode::PickFirmware ? tr(STR_BACK) : tr(STR_HOME)) : tr(STR_BACK);
   const bool hasEntries = entryCount() > 0;
-  const bool selectingFirmwareFile = mode == Mode::PickFirmware && hasEntries && entryName(selectorIndex).back() != '/';
+  const std::string selectedName = hasEntries ? entryName(selectorIndex) : std::string{};
+  const bool selectingFirmwareFile = mode == Mode::PickFirmware && !selectedName.empty() && selectedName.back() != '/';
   const char* confirmLabel = !hasEntries ? "" : (selectingFirmwareFile ? tr(STR_SELECT) : tr(STR_OPEN));
   // The Options menu is available for every entry in Books mode. The menu always
   // offers the browser display options (sort + visibility); supported files get

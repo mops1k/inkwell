@@ -35,7 +35,9 @@ class MappedInputManager {
   bool wasAnyPressed() const;
   // True if any press has been sampled since the last update(). Safe to call
   // mid-stall from within loop() to yield expensive work to button input.
-  bool hasPendingInput() const { return gpio.hasPendingInput(); }
+  bool hasPendingInput() const {
+    return gpio.hasPendingInput() || (virtualPressed_ | virtualReleased_ | virtualPendingRelease_ | virtualState_) != 0;
+  }
   bool wasAnyReleased() const;
   unsigned long getHeldTime() const;
   Labels mapLabels(const char* back, const char* confirm, const char* previous, const char* next) const;
@@ -49,13 +51,38 @@ class MappedInputManager {
   // Drain one queued raw button edge from the background sampler (FIFO). Returns
   // false when empty. Used by ButtonEventManager to drive its press-type FSM.
   bool popRawEdge(HalGPIO::ButtonEdge& out) const { return gpio.popButtonEdge(out); }
-  // Drop all queued/pending raw edges (activity transitions).
-  void flushRawEdges() const { gpio.flushButtonEdges(); }
+  // Drop all queued/pending raw edges and touch gestures (activity transitions).
+  void flushRawEdges() const;
+  // Drop only queued touch gestures and clear the touch-generated button state.
+  // Used when input drain completes while a finger is still on the panel.
+  void flushTouchEvents() const;
+
+  // Touch gestures captured by the sampler in the panel-native normalized frame.
+  // The screen layer maps them to logical coordinates and routes the action.
+  bool hasTouch() const { return gpio.hasTouch(); }
+  bool isTouching() const { return gpio.isTouching(); }
+  bool wasTouchActivity() const { return gpio.wasTouchActivity(); }
+  bool popTouchEvent(HalGPIO::TouchEvent& out) const { return gpio.popTouchEvent(out); }
+
+  // Touch-generated logical button presses. These are kept separate from the
+  // physical button path so a touch fallback can drive both screens that consume
+  // ButtonEvents and screens that poll mappedInput directly. A press is visible
+  // for the current main-loop tick and its release for the next one; activity
+  // transitions and flushed touch input clear both. The touch router calls
+  // advanceVirtualInput() once at the start of each loop.
+  void injectVirtualPress(Button button) const;
+  void advanceVirtualInput() const;
+  void clearVirtualInput() const;
 
  private:
   HalGPIO& gpio;
   static bool (*stripReversedPredicate)();
+  mutable uint8_t virtualPressed_ = 0;
+  mutable uint8_t virtualReleased_ = 0;
+  mutable uint8_t virtualState_ = 0;
+  mutable uint8_t virtualPendingRelease_ = 0;
 
+  static uint8_t buttonBit(Button button);
   // Left/Right swap when the front-button strip runs bottom-to-top on screen, so
   // "previous" always sits above "next". The separate side buttons stay unchanged.
   static Button applyStripOrder(Button button);

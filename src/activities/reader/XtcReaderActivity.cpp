@@ -72,6 +72,13 @@ void XtcReaderActivity::onExit() {
   xtc.reset();
 }
 
+bool XtcReaderActivity::onTouchTap(const int x, const int y) {
+  (void)x;
+  (void)y;
+  // The wake input guard swallows buttons; a tap during that window must not leak page events.
+  return inputDrainGuard.active;
+}
+
 void XtcReaderActivity::loop() {
   if (inputDrainGuard.shouldDrain(mappedInput)) {
     buttonEvents.drain();

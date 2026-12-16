@@ -27,8 +27,31 @@ class SettingsActivity final : public Activity {
   std::vector<SettingInfo::SubmenuData> submenuData;
   bool needsHalfRefresh = false;
 
+  // Last rendered hit geometry. Taps are resolved against the frame that is on screen,
+  // so the page window cannot drift from the tap coordinates.
+  struct TabHitCell {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+  };
+  std::vector<TabHitCell> tabHitCells_;
+
+  struct ListHitGeometry {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int rowHeight = 0;
+    int itemCount = 0;
+    int selectedIndex = 0;
+  };
+  ListHitGeometry listHitGeometry_;
+  bool listGeometryValid = false;
+
   void enterCategory(int categoryIndex);
   void toggleCurrentSetting();
+  bool openSettingSelector(const SettingInfo& setting);
   [[nodiscard]] bool isListItemSelectable(int settingIdx) const;
 
  public:
@@ -38,4 +61,6 @@ class SettingsActivity final : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool onTouchTap(int x, int y) override;
+  bool onTouchSwipe(int xStart, int yStart, int xEnd, int yEnd) override;
 };

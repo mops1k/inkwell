@@ -25,11 +25,11 @@ void ClockSettingsActivity::buildMenuItems() {
   {
     auto tzSetting = SettingInfo::Enum(
         StrId::STR_TIMEZONE, &CrossPointSettings::timeZone,
-        {StrId::STR_TZ_UTC, StrId::STR_TZ_CET, StrId::STR_TZ_EET, StrId::STR_TZ_MSK, StrId::STR_TZ_UTC_PLUS4,
-         StrId::STR_TZ_IST, StrId::STR_TZ_UTC_PLUS7, StrId::STR_TZ_UTC_PLUS8, StrId::STR_TZ_UTC_PLUS9,
-         StrId::STR_TZ_AEST, StrId::STR_TZ_NZST, StrId::STR_TZ_UTC_MINUS3, StrId::STR_TZ_EST, StrId::STR_TZ_CST,
-         StrId::STR_TZ_MST, StrId::STR_TZ_PST, StrId::STR_TZ_AST_ADT, StrId::STR_TZ_ACST_ACDT, StrId::STR_TZ_AKST_AKDT,
-         StrId::STR_TZ_UTC_PLUS5},
+        {StrId::STR_TZ_UTC,       StrId::STR_TZ_CET,       StrId::STR_TZ_EET,       StrId::STR_TZ_MSK,
+         StrId::STR_TZ_UTC_PLUS4, StrId::STR_TZ_IST,       StrId::STR_TZ_UTC_PLUS7, StrId::STR_TZ_UTC_PLUS8,
+         StrId::STR_TZ_UTC_PLUS9, StrId::STR_TZ_AEST,      StrId::STR_TZ_NZST,      StrId::STR_TZ_UTC_MINUS3,
+         StrId::STR_TZ_EST,       StrId::STR_TZ_CST,       StrId::STR_TZ_MST,       StrId::STR_TZ_PST,
+         StrId::STR_TZ_AST_ADT,   StrId::STR_TZ_ACST_ACDT, StrId::STR_TZ_AKST_AKDT, StrId::STR_TZ_UTC_PLUS5},
         "timeZone", StrId::STR_CAT_SYSTEM);
     menuItems.push_back(std::move(tzSetting));
   }
@@ -104,7 +104,9 @@ void ClockSettingsActivity::render(RenderLock&&) {
   const char* driftWarning = tr(STR_CLOCK_SETTINGS_WARNING_DRIFT);
 
   std::string warning = driftWarning;
-  if (!gpio.deviceIsX3()) {
+  // X3 and X4 Pro have an external RTC (DS3231 / BM8563), so the clock does not
+  // need the LP timer held alive through sleep; X4 does, hence the battery cost.
+  if (!gpio.deviceIsX3() && !gpio.deviceIsX4Pro()) {
     warning = std::string(batteryWarning) + "; " + driftWarning;
   }
 

@@ -35,3 +35,25 @@ target_link_libraries(FirmwareManifestParserTest PRIVATE
 )
 
 gtest_discover_tests(FirmwareManifestParserTest)
+
+add_executable(OtaValidateTest
+  OtaValidateTest.cpp
+)
+
+target_include_directories(OtaValidateTest PRIVATE
+  ${REPO_ROOT}/test/shims
+  ${REPO_ROOT}/src
+)
+
+target_link_libraries(OtaValidateTest PRIVATE
+  crosspoint_test_common
+  GTest::gtest_main
+)
+
+gtest_discover_tests(OtaValidateTest)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME GenerateManifestTest
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/GenerateManifestTest.py
+          ${REPO_ROOT}/scripts/generate_manifest.py
+)

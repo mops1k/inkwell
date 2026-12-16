@@ -145,14 +145,46 @@ void SettingsSubmenuActivity::onSettingToggled(int /*index*/) {
   if (persistSettingsOnChange) SETTINGS.saveToFile();
 }
 
+bool SettingsSubmenuActivity::onTouchTap(const int x, const int y) {
+  const auto& geometry = listHitGeometry_;
+  if (!geometry.valid) {
+    if (overlayPanel) finish();
+    return true;
+  }
+  const Rect rect{geometry.x, geometry.y, geometry.width, geometry.height};
+  const int index = UITheme::listRowIndexAt(rect, geometry.itemCount, geometry.selectedIndex, geometry.rowHeight, x, y);
+  if (index < 0 || index >= static_cast<int>(menuItems.size())) {
+    if (overlayPanel) finish();
+    return true;
+  }
+  const auto& item = menuItems[index];
+  if (item.isSeparator || UITheme::isSeparatorTitle(item.getTitle())) return true;
+
+  selectedIndex = index;
+  if (item.type == SettingType::ENUM) {
+    auto selector = createSelectorActivity(item, renderer, mappedInput);
+    if (selector) {
+      startActivityForResult(std::move(selector), [this](const ActivityResult&) {
+        CrossPointSettings::normalizeDependentSettings(SETTINGS);
+        if (persistSettingsOnChange) SETTINGS.saveToFile();
+        needsHalfRefresh = true;
+        requestUpdate();
+      });
+      return true;
+    }
+  }
+  toggleCurrentItem();
+  return true;
+}
+
 void SettingsSubmenuActivity::render(RenderLock&&) {
   const int panelTop = overlayPanel ? renderer.getScreenHeight() / 4 : 0;
   if (overlayPanel) {
     renderer.syncWriteBufferFromDisplayed();
-    renderer.fillRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 12,
-                             true, true, false, false, Color::White);
-    renderer.drawRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 2, 12,
-                             true, true, false, false, true);
+    renderer.fillRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 12, true,
+                             true, false, false, Color::White);
+    renderer.drawRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 2, 12, true,
+                             true, false, false, true);
   } else {
     renderer.clearScreen();
   }
@@ -165,7 +197,8 @@ void SettingsSubmenuActivity::render(RenderLock&&) {
     contentRect.height = std::max(0, contentBottom - contentRect.y);
   }
 
-  GUI.drawHeader(renderer, Rect{contentRect.x, contentRect.y + metrics.topPadding, contentRect.width, metrics.headerHeight},
+  GUI.drawHeader(renderer,
+                 Rect{contentRect.x, contentRect.y + metrics.topPadding, contentRect.width, metrics.headerHeight},
                  I18N.get(titleId));
 
   const int contentTop = contentRect.y + metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;

@@ -1,6 +1,10 @@
 #include "HalPowerManager.h"
 
+#include <BoardConfig.h>
 #include <Logging.h>
+
+#include "HalFrontlight.h"
+#include "HalI2C.h"
 #include <PowerManager.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -78,6 +82,13 @@ void HalPowerManager::begin() {
     Wire.setTimeOut(4);
     _batteryUseI2C = true;
     gpio.pollPowerStatus();
+  } else if (gpio.deviceIsX4Pro()) {
+    // X4 Pro: CW2017 fuel gauge at 0x63 on the shared touch/RTC bus (39/38).
+    // I2C must come after gpio.begin() so the input/touch setup has finished.
+    const auto& gauge = BoardConfig::ACTIVE.batteryGauge;
+    Wire.begin(gauge.i2cSda, gauge.i2cScl, gauge.i2cHz);
+    Wire.setTimeOut(4);
+    _batteryUseGauge = true;
   } else {
     pinMode(BAT_GPIO0, INPUT);
     _x4LastPersistedPercent = readPersistedX4Percent();
@@ -206,6 +217,10 @@ void HalPowerManager::exitWaveformWait() {
 }
 
 void HalPowerManager::startDeepSleep(HalGPIO& gpio, bool keepClockAlive) const {
+  // The LEDC frontlight would otherwise keep drawing through deep sleep. Turn
+  // the hardware off without touching the saved preference; main() restores it
+  // after a wake when Restore Light on Wake allows.
+  Frontlight.setOn(false);
   if (!_batteryUseI2C && x4Battery.known()) {
     // Checkpoints are base estimates, never the adjusted display percentage.
     const uint16_t percent = x4Battery.percentage();
@@ -246,6 +261,13 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, bool keepClockAlive) const {
     freeink::PowerManager::powerDownRailsForSleep();
     esp_sleep_config_gpio_isolate();
     gpio_deep_sleep_hold_en();
+  } else if (gpio.deviceIsX4Pro()) {
+    // X4 Pro: GPIO13 is the display CS, not the X4 battery latch. The board has
+    // no battery latch; cut the gated rails and let the S3 ext1 power-button
+    // wakeup (armed below) restore the MCU. RTC time survives deep sleep.
+    freeink::PowerManager::powerDownRailsForSleep();
+    esp_sleep_config_gpio_isolate();
+    gpio_deep_sleep_hold_en();
   } else {
     constexpr gpio_num_t GPIO_SPIWP = GPIO_NUM_13;
     // Release any GPIO hold from a previous sleep cycle (keepClockAlive=true leaves GPIO13 held after wake).
@@ -270,7 +292,13 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, bool keepClockAlive) const {
   // completely powered off, so the power button is hard-wired to briefly provide power to the MCU, waking it up
   // regardless of the wakeup source configuration.
   // When keepClockAlive is true, this is the actual wakeup mechanism since the MCU stays powered.
+#if FREEINK_DEVICE_X4PRO
+  // ESP32-S3 wakes through RTC ext1; the SDK picks the SoC-correct source and
+  // reads the active profile's power pin/polarity (GPIO3, active-low).
+  freeink::PowerManager::armPowerButtonWakeup();
+#else
   esp_deep_sleep_enable_gpio_wakeup(1ULL << InputManager::POWER_BUTTON_PIN, ESP_GPIO_WAKEUP_GPIO_LOW);
+#endif
   // Enter Deep Sleep
   esp_deep_sleep_start();
 }
@@ -281,6 +309,17 @@ void HalPowerManager::pollBatteryPercentage() {
   if (_batteryPolled && now - _batteryLastPollMs < BATTERY_POLL_MS) return;
   _batteryPolled = true;
   _batteryLastPollMs = now;
+  if (_batteryUseGauge) {
+    // X4 Pro CW2017: BatteryMonitor's gauge backend dispatches on the active
+    // board profile (GaugeType::Cw2017) and verifies/uploads the BATINFO table.
+    HalI2C::Lock i2cLock;
+    static const BatteryMonitor gauge;
+    uint16_t percent = 0;
+    if (gauge.readPercentageChecked(percent) && percent <= 100) {
+      _batteryCachedPercent.store(percent, std::memory_order_relaxed);
+    }
+    return;
+  }
   if (_batteryUseI2C) {
     uint16_t soc = 0;
     if (X3GPIO::readI2CReg16LE(I2C_ADDR_BQ27220, BQ27220_SOC_REG, &soc) && soc <= 100) {

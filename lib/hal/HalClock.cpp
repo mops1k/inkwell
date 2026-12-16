@@ -1,9 +1,11 @@
 #include "HalClock.h"
 
 #include <Arduino.h>
+#include <BoardConfig.h>
 #include <HalGPIO.h>
 #include <Logging.h>
 #include <Preferences.h>
+#include <Rtc.h>
 #include <WiFi.h>
 #include <Wire.h>  // Needed for I2C communication with the RTC
 #include <esp_private/esp_clk.h>
@@ -14,6 +16,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+
+#include "HalI2C.h"
 
 // ---- RTC / I2C configuration ----------------------------------------------
 // Pins for ESP32-C3 (according to https://gist.github.com/CrazyCoder/1c5f846adee18e21f91e264601a6ddce)
@@ -220,20 +224,85 @@ static bool initExternalRTC();
 static float readExternalTemp();
 
 static float readChipTemperatureC() {
-  // ESP32 and ESP32-C3 use the internal ADC temperature sensor.
-  if (initExternalRTC()) {
+  // X3's DS3231 exposes a temperature register for the drift model; the X4
+  // Pro BM8563 has none, so fall back to the SoC sensor on every other board.
+  if (gpio.deviceIsX3() && initExternalRTC()) {
     return readExternalTemp();
   }
   return (float)temperatureRead();
 }
 
-// ---- New internal helpers for DS3231 ---------------------------------------
+// ---- External RTC helpers --------------------------------------------------
+// X4 Pro (and any board that describes an I2C RTC in BoardConfig) goes through
+// the SDK's Rtc driver, which selects the right register map from the active
+// board profile (PCF8563/BM8563 on X4 Pro). X3 keeps its legacy DS3231 path
+// because its profile does not declare the RTC on the SDK sensor bus.
+
+static bool boardHasSdkRtc() {
+  const auto& sensors = BoardConfig::ACTIVE.sensors;
+  return sensors.rtcAddr != 0 && sensors.rtcType != BoardConfig::RtcType::None;
+}
+
+static freeink::Rtc& sdkRtc() {
+  static freeink::Rtc rtc;
+  return rtc;
+}
+
+static bool sdkDateTimeToEpoch(const freeink::Rtc::DateTime& dt, time_t* out) {
+  static constexpr uint16_t MIN_YEAR = 2020;
+  if (dt.year < MIN_YEAR || dt.month < 1 || dt.month > 12 || dt.day < 1 || dt.day > 31 || dt.hour >= 24 ||
+      dt.minute >= 60 || dt.second >= 60) {
+    return false;
+  }
+  struct tm timeinfo = {};
+  timeinfo.tm_year = static_cast<int>(dt.year) - 1900;
+  timeinfo.tm_mon = static_cast<int>(dt.month) - 1;
+  timeinfo.tm_mday = dt.day;
+  timeinfo.tm_hour = dt.hour;
+  timeinfo.tm_min = dt.minute;
+  timeinfo.tm_sec = dt.second;
+  const time_t epoch = timegm_compat(&timeinfo);
+  // Reject impossible dates (e.g. Feb 31) the RTC should not contain anyway.
+  struct tm check = {};
+  gmtime_r(&epoch, &check);
+  if (check.tm_year != timeinfo.tm_year || check.tm_mon != timeinfo.tm_mon || check.tm_mday != timeinfo.tm_mday) {
+    return false;
+  }
+  *out = epoch;
+  return true;
+}
+
+static freeink::Rtc::DateTime epochToSdkDateTime(time_t t) {
+  struct tm timeinfo = {};
+  gmtime_r(&t, &timeinfo);
+  freeink::Rtc::DateTime dt;
+  dt.year = static_cast<uint16_t>(timeinfo.tm_year + 1900);
+  dt.month = static_cast<uint8_t>(timeinfo.tm_mon + 1);
+  dt.day = static_cast<uint8_t>(timeinfo.tm_mday);
+  dt.hour = static_cast<uint8_t>(timeinfo.tm_hour);
+  dt.minute = static_cast<uint8_t>(timeinfo.tm_min);
+  dt.second = static_cast<uint8_t>(timeinfo.tm_sec);
+  dt.weekday = static_cast<uint8_t>(timeinfo.tm_wday);
+  return dt;
+}
 
 static bool initExternalRTC() {
   static bool initialized = false;
   static bool exists = false;
   if (initialized) return exists;
   initialized = true;
+
+  if (boardHasSdkRtc()) {
+    HalI2C::Lock i2cLock;
+    exists = sdkRtc().begin();
+    if (exists) {
+      LOG_INF("CLK", "External RTC found (%s).",
+              BoardConfig::ACTIVE.sensors.rtcType == BoardConfig::RtcType::Pcf8563 ? "PCF8563/BM8563" : "DS3231");
+    } else {
+      LOG_INF("CLK", "No external RTC found.");
+    }
+    return exists;
+  }
 
   if (!gpio.deviceIsX3()) {
     LOG_DBG("CLK", "Skipping DS3231 init on non-X3 board");
@@ -251,8 +320,13 @@ static bool initExternalRTC() {
   return exists;
 }
 
-// Write full date+time to DS3231 (all 7 registers)
+// Write full date+time to the external RTC.
 static void writeExternalRTC(time_t t) {
+  if (boardHasSdkRtc()) {
+    HalI2C::Lock i2cLock;
+    sdkRtc().set(epochToSdkDateTime(t));
+    return;
+  }
   struct tm timeinfo;
   gmtime_r(&t, &timeinfo);  // DS3231 is usually operated in UTC
 
@@ -268,8 +342,15 @@ static void writeExternalRTC(time_t t) {
   Wire.endTransmission();
 }
 
-// Read time from DS3231
+// Read time from the external RTC.
 static time_t readExternalRTC() {
+  if (boardHasSdkRtc()) {
+    HalI2C::Lock i2cLock;
+    freeink::Rtc::DateTime dt;
+    if (!sdkRtc().now(dt)) return 0;
+    time_t epoch = 0;
+    return sdkDateTimeToEpoch(dt, &epoch) ? epoch : 0;
+  }
   Wire.beginTransmission(DS3231_ADDRESS);
   Wire.write(0x00);
   if (Wire.endTransmission() != 0) return 0;
@@ -294,7 +375,7 @@ static time_t readExternalRTC() {
   return timegm_compat(&timeinfo);
 }
 
-// Read temperature (Register 0x11)
+// Read temperature (DS3231 register 0x11; only X3 calls this).
 static float readExternalTemp() {
   Wire.beginTransmission(DS3231_ADDRESS);
   Wire.write(0x11);
@@ -422,7 +503,7 @@ static double computeCorrectedElapsedSec(uint64_t lpNow, float tempNow) {
 /// Capture current time + LP timer into RTC memory, and epoch into NVS.
 static void capture(bool lpValid) {
   rtcEpoch = time(nullptr);
-  // Update DS3231 only when the current time is authoritative.
+  // Update the external RTC only when the current time is authoritative.
   if (initExternalRTC() && !clockApproximate) {
     writeExternalRTC(rtcEpoch);
   }
@@ -648,7 +729,7 @@ bool restoreExternalDate() {
   rtcEpoch = rtcTime;
   clockApproximate = false;
   currentDateKnown = true;
-  LOG_INF("CLK", "Got time from DS3231.");
+  LOG_INF("CLK", "Got time from external RTC.");
   return true;
 }
 
@@ -756,16 +837,16 @@ void updatePeriodic(const char* preferredServer) {
     syncNtpIfDue(preferredServer);
   }
 
-  // DS3231 (if present) has priority, synchronize the system time
-  // every 10 minutes directly against the RTC, instead of calculating.
+  // The external RTC (if present) has priority: synchronize the system time
+  // every 10 minutes directly against it instead of calculating.
   if (initExternalRTC()) {
     time_t rtcTime = readExternalRTC();
     if (rtcTime > 1577836800) {  // Check if time is after 2020 (plausible timestamp)
       setSystemClock(rtcTime);
       currentDateKnown = true;
-      LOG_DBG("CLK", "Systemtime has been taken from DS3231");
+      LOG_DBG("CLK", "Systemtime has been taken from external RTC");
+      return;
     }
-    return;
   }
 
   if (!isSynced()) {
@@ -898,10 +979,10 @@ bool applyClientTime(time_t timestamp) {
   rtcEpoch = timestamp;
   LOG_INF("CLK", "Applied client time: %lld", (long long)timestamp);
 
-  // Persist to RTC if available (X3 only)
+  // Persist to the external RTC if the board has one.
   if (initExternalRTC()) {
     writeExternalRTC(timestamp);
-    LOG_DBG("CLK", "Persisted client time to DS3231 RTC");
+    LOG_DBG("CLK", "Persisted client time to external RTC");
   }
 
   // Also persist to NVS

@@ -188,6 +188,8 @@ void SystemInformationActivity::render(RenderLock&&) {
     drawRow(tr(STR_SD_CARD), sdMessage);
   } else if (status.sdTotalBytes > 0) {
     drawRow(tr(STR_SD_CARD), formatBytes(status.sdUsedBytes) + " / " + formatBytes(status.sdTotalBytes));
+  } else if (!status.sdAvailable) {
+    drawRow(tr(STR_SD_CARD), tr(STR_SD_CARD_NOT_FOUND));
   } else {
     drawRow(tr(STR_SD_CARD), tr(STR_NOT_SET));
   }

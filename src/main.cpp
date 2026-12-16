@@ -7,6 +7,7 @@
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
+#include <HalFrontlight.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
 #include <HalSpiBus.h>
@@ -20,11 +21,13 @@
 #include <QuickWakePolicy.h>
 #include <SPI.h>
 #include <WiFi.h>
+#include <XteinkDetect.h>
 #include <builtinFonts/all.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <soc/soc_caps.h>
 
 #include <cstring>
 #include <vector>
@@ -52,6 +55,7 @@
 #include "images/LoadingIcon.h"
 #include "network/BootHealth.h"
 #include "util/ButtonNavigator.h"
+#include "util/FrontlightControl.h"
 #include "util/ReaderFontSizeOptions.h"
 #include "util/ScreenshotUtil.h"
 
@@ -281,8 +285,14 @@ static bool writeQuickWakeMarker(quick_wake::MarkerMode mode) {
 
 static quick_wake::BootCause earlyWakeCause() {
   if (esp_reset_reason() == ESP_RST_POWERON) return quick_wake::BootCause::PowerOn;
-  if (esp_reset_reason() == ESP_RST_DEEPSLEEP && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
-    return quick_wake::BootCause::ButtonDeepSleep;
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+    const auto cause = esp_sleep_get_wakeup_cause();
+    bool buttonWake = cause == ESP_SLEEP_WAKEUP_GPIO;
+#if SOC_PM_SUPPORT_EXT1_WAKEUP
+    // ESP32-S3 (X4 Pro) uses RTC ext1 for the power-button wakeup.
+    buttonWake = buttonWake || cause == ESP_SLEEP_WAKEUP_EXT1;
+#endif
+    if (buttonWake) return quick_wake::BootCause::ButtonDeepSleep;
   }
   return quick_wake::BootCause::Other;
 }
@@ -461,7 +471,9 @@ static void serviceBootPowerRelease() {
 }
 
 static void refreshSleepCalendar() {
-  if (gpio.deviceIsX3() && !HalClock::hasCurrentDate()) {
+  // Both RTC boards (X3 DS3231, X4 Pro BM8563) can seed the calendar even when
+  // clock maintenance is off and NVS has no recent date.
+  if ((gpio.deviceIsX3() || gpio.deviceIsX4Pro()) && !HalClock::hasCurrentDate()) {
     HalClock::restoreExternalDate();
   }
   if (HalClock::hasCurrentDate()) {
@@ -555,13 +567,16 @@ void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Normal CPU frequency for the remaining sleep preparation.
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
   // On X3 the DS3231 keeps time independently, so there's no need to keep the MCU
-  // powered during deep sleep for LP timer preservation.
+  // powered during deep sleep for LP timer preservation. X4 Pro has a BM8563 too,
+  // but its RTC memory/LP timer survives deep sleep without an extra battery cost
+  // and serves as a fallback when the external RTC is missing or invalid.
   const bool keepLpAlive = SETTINGS.useClock && !gpio.deviceIsX3();
   const bool isQuickResumeSleep = quick_wake::isQuickSleep(
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME, fromTimeout,
       SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT);
   APP_STATE.quickSleepHome = isQuickResumeSleep ? activityManager.captureHomeForQuickSleep() : HomeSleepState{};
-  const bool calendarSleep = !isQuickResumeSleep && SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CALENDAR;
+  const bool calendarSleep =
+      !isQuickResumeSleep && SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CALENDAR;
   if (calendarSleep) {
     if (!skipSleepCalendarSync) {
       sleepCalendarSyncMarker = SLEEP_CALENDAR_SYNC_MAGIC;
@@ -615,6 +630,19 @@ void enterDeepSleep(bool fromTimeout = false) {
 }
 
 void setupDisplayAndFonts(bool seamless = false, bool skipSdFontDiscovery = false) {
+#if FREEINK_DEVICE_X4PRO
+  // C3 resolves its display controller in HalGPIO::begin() before SPI owns the
+  // panel pins. The X4 Pro build skips that C3-only path, so probe the panel
+  // (SSD1677 vs UC8179/UC8279 batch) here, before display.begin() selects and
+  // initializes its driver.
+  static bool controllerResolved = false;
+  if (!controllerResolved) {
+    controllerResolved = true;
+    if (freeink::applyXteinkDisplayController()) {
+      LOG_DBG("MAIN", "Panel controller: UltraChip UC81xx variant detected");
+    }
+  }
+#endif
   display.begin(seamless);
   renderer.begin();
   activityManager.begin();
@@ -856,7 +884,7 @@ void setup() {
   }
 #endif
 
-  LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
+  LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : (gpio.deviceIsX4Pro() ? "X4 Pro" : "X4"));
   // The gate ran before Serial was open, so this is the first chance to report it. INF
   // level: a rejected wake leaves no other trace, and release builds must be able to
   // answer "why did nothing happen when I pressed power".
@@ -926,33 +954,35 @@ void setup() {
     // is dead time on a dark screen — it measured 501-508 ms across X3 and X4, roughly
     // 15% of time-to-logo, spent to answer one yes/no question.
     //
-    // The combo itself is read from fresh ADC samples (isHeldNow), which need no warm-up.
-    // The loop remains only to prime the cache that isPressed() reads, because the "hold
-    // Back at boot to skip resuming the reader" check further down consumes that cache and
-    // nothing calls update() in between. The 5 ms debounce means a handful of passes is
-    // enough; the 500 ms this replaces was not backed by any documented HalGPIO contract.
+    // X3/X4 read the combo from fresh ADC samples (isHeldNow), which need no warm-up.
+    // X4 Pro has no ADC ladder: its side keys are digital and BTN_UP is GPIO0, a boot
+    // strap pin, so the recovery chord uses DOWN (GPIO7) and the normal debounced path.
+    // The loop primes the cache that isPressed() reads, because the "hold Back at boot
+    // to skip resuming the reader" check further down consumes that cache and nothing
+    // calls update() in between.
+    const bool x4Pro = gpio.deviceIsX4Pro();
     const unsigned long primeStart = millis();
-    while (millis() - primeStart < 60) {
+    while (millis() - primeStart < (x4Pro ? 20UL : 60UL)) {
       gpio.update();
       delay(10);
     }
-    if (gpio.isHeldNow(HalGPIO::BTN_UP)) {
+    if (x4Pro ? gpio.isPressed(HalGPIO::BTN_DOWN) : gpio.isHeldNow(HalGPIO::BTN_UP)) {
       recoveryFirmwareMode = true;
-      LOG_INF("MAIN", "Recovery firmware mode (UP + POWER held at boot)");
+      LOG_INF("MAIN", "Recovery firmware mode (%s + POWER held at boot)", x4Pro ? "DOWN" : "UP");
     }
     markBootPhase(BootPhase::RecoverySettle);
   }
 
   // SD Card Initialization
-  // We need 6 open files concurrently when parsing a new chapter
+  // We need 6 open files concurrently when parsing a new chapter.
+  // A missing card is not a boot failure: stock firmware boots to a usable UI
+  // without one, and so do we. HalStorage keeps every operation safe while the
+  // volume is unmounted, the shelf shows an "insert card" empty state, and
+  // "Refresh library" retries the mount once a card is in the slot.
   if (!Storage.begin()) {
-    LOG_ERR("MAIN", "SD card initialization failed");
-    setupDisplayAndFonts();
-    markBootPhase(BootPhase::DisplayFonts);
-    activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
-    markBootPhase(BootPhase::FirstPaint);
-    logBootSummary();
-    return;
+    const char* const probeStage = Storage.sdProbeStage();
+    LOG_ERR("MAIN", "SD card not available (%s); booting without storage",
+            probeStage[0] != '\0' ? probeStage : "no card");
   }
   markBootPhase(BootPhase::SdMount);
   powerManager.beginBatteryCalibration();
@@ -974,6 +1004,12 @@ void setup() {
   OPDS_STORE.loadFromFile();
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
+
+  // Brightness and warmth are always restored. A normal wake starts with the
+  // light off unless Restore Light on Wake is enabled; silent maintenance
+  // reboots preserve the live state so they do not unexpectedly go dark.
+  const bool restoreLightOn = SETTINGS.frontlightOn != 0 && (SETTINGS.frontlightRestoreOnWake != 0 || isSilentReboot);
+  Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn);
   // In LandscapeCounterClockwise the front-button strip runs bottom-to-top on screen, so the
   // logical Left/Right roles (and their hints) swap to keep "previous/Up" above "next/Down".
   // See MappedInputManager::setStripReversedPredicate and issue #87.
@@ -1257,8 +1293,8 @@ void loop() {
   // then ran there. Harmless for most actions, fatal for one: a long press that brings WiFi up
   // (reader -> KOReader sync) reached WiFi.begin() at 10 MHz and wedged. Holding a button is
   // user activity by any reasonable reading, so count it as such.
-  if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.isAnyPressed() || halTiltSensor.hadActivity() ||
-      activityManager.preventAutoSleep()) {
+  if (gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.isAnyPressed() || gpio.wasTouchActivity() ||
+      gpio.isTouching() || halTiltSensor.hadActivity() || activityManager.preventAutoSleep()) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }
@@ -1431,7 +1467,12 @@ void loop() {
     ButtonEventManager::ButtonEvent ev;
     std::vector<ButtonEventManager::ButtonEvent> defaultEvents;
     defaultEvents.reserve(8);
+    // Activity-local synthetic events (touch fallback) are for the current
+    // screen's own ButtonEvent loop only. Whatever the previous tick left
+    // unconsumed must not be reinterpreted as a globally configured action.
+    buttonEventManager.discardActivityOnlyEvents();
     while (buttonEventManager.consumeEvent(ev)) {
+      if (ev.activityOnly) continue;
       // The wake press is drained until stable release. Retain the startup
       // hold guard as well, including when a custom action replaces Sleep.
       if (ev.button == B::Power && ev.type == ButtonEventManager::PressType::Long && millis() < allowSleepAt) continue;
@@ -1538,6 +1579,12 @@ void loop() {
           break;
         case BA::BTN_DICTIONARY_SELECT:
           activityManager.dispatchButtonAction(BA::BTN_DICTIONARY_SELECT);
+          break;
+        case BA::BTN_TOGGLE_FRONTLIGHT:
+          if (Frontlight.present()) {
+            FrontlightControl::toggleOn();
+            SETTINGS.saveToFile();
+          }
           break;
         case BA::BTN_IGNORE:
           // Explicit "do nothing": swallow the event so neither a global action nor the

@@ -18,8 +18,8 @@ std::string formatValue(const ShelfBook& book) { return bookFormatLabel(book.for
 // Display order of the sort picker: the two keys the shelf started with, then
 // the ones the parity work added. Kept here rather than in the activity so the
 // name table and the picker can never list different sets.
-constexpr SortKey kSortKeys[] = {SortKey::Title,  SortKey::Author,   SortKey::Series, SortKey::LastOpened,
-                                 SortKey::Progress, SortKey::Size, SortKey::Added,  SortKey::Year};
+constexpr SortKey kSortKeys[] = {SortKey::Title,    SortKey::Author, SortKey::Series, SortKey::LastOpened,
+                                 SortKey::Progress, SortKey::Size,   SortKey::Added,  SortKey::Year};
 static_assert(sizeof(kSortKeys) / sizeof(kSortKeys[0]) == kSortKeyCount, "sort key table must list every key");
 
 // A four-digit publication year; anything else is "unknown" and sorts last.
@@ -328,9 +328,8 @@ void LibraryQuery::collectValues(const ShelfIndex& index, FilterField field, std
   std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return compareFold(a, b) < 0; });
 }
 
-void LibraryQuery::collectValueCounts(const ShelfIndex& index, FilterField field,
-                                      std::vector<FilterValueCount>& out, size_t cap,
-                                      const std::vector<SortStat>* stats) const {
+void LibraryQuery::collectValueCounts(const ShelfIndex& index, FilterField field, std::vector<FilterValueCount>& out,
+                                      size_t cap, const std::vector<SortStat>* stats) const {
   out.clear();
   if (field == FilterField::None) return;
   if (field == FilterField::ReadingStatus) {
@@ -358,8 +357,8 @@ void LibraryQuery::collectValueCounts(const ShelfIndex& index, FilterField field
     if (isHidden(book)) continue;
     const std::string value = field == FilterField::Format ? formatValue(book) : fieldValue(book.meta, field);
     if (value.empty()) continue;
-    const auto existing = std::find_if(out.begin(), out.end(),
-                                       [&value](const FilterValueCount& entry) { return entry.value == value; });
+    const auto existing =
+        std::find_if(out.begin(), out.end(), [&value](const FilterValueCount& entry) { return entry.value == value; });
     if (existing != out.end()) {
       ++existing->count;
       continue;
@@ -375,18 +374,23 @@ void collectValues(const ShelfIndex& index, FilterField field, std::vector<std::
   LibraryQuery{}.collectValues(index, field, out, cap);
 }
 
-int LibraryQuery::countWith(const ShelfIndex& index, FilterField field, const std::vector<SortStat>* stats) const {
-  if (field == FilterField::None) return 0;
+int LibraryQuery::countVisible(const ShelfIndex& index, const std::vector<SortStat>* stats) const {
   (void)stats;
   int count = 0;
   for (const auto& book : index.books) {
+    if (!isHidden(book)) ++count;
+  }
+  return count;
+}
+
+int LibraryQuery::countWith(const ShelfIndex& index, FilterField field, const std::vector<SortStat>* stats) const {
+  if (field == FilterField::None) return 0;
+  // Every visible book has a reading status, so that dimension counts the
+  // whole visible library; the metadata dimensions count non-empty values.
+  if (field == FilterField::ReadingStatus) return countVisible(index, stats);
+  int count = 0;
+  for (const auto& book : index.books) {
     if (isHidden(book)) continue;
-    // Every visible book has a reading status, so that dimension counts the
-    // whole visible library; the metadata dimensions count non-empty values.
-    if (field == FilterField::ReadingStatus) {
-      ++count;
-      continue;
-    }
     const std::string value = field == FilterField::Format ? formatValue(book) : fieldValue(book.meta, field);
     if (!value.empty()) ++count;
   }

@@ -720,7 +720,8 @@ void LyraCarouselTheme::drawList(const GfxRenderer& renderer, Rect rect, int ite
 // Tab bar — solid black background + solid black active tab, inverted text
 // ---------------------------------------------------------------------------
 void LyraCarouselTheme::drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs,
-                                   bool selected, bool fullWidth) const {
+                                   bool selected, bool fullWidth, std::vector<Rect>* cellRects) const {
+  if (cellRects) cellRects->assign(tabs.size(), Rect{});
   constexpr int hPad = 8;
   int currentX = rect.x + LyraCarouselMetrics::values.contentSidePadding;
 
@@ -742,6 +743,7 @@ void LyraCarouselTheme::drawTabBar(const GfxRenderer& renderer, Rect rect, const
       const auto cell = TabBarLayout::cell(widths, static_cast<int>(index), rect.x, rect.width,
                                            LyraCarouselMetrics::values.contentSidePadding);
       if (cell.width <= 0) continue;
+      if (cellRects) (*cellRects)[index] = Rect{cell.x, rect.y, cell.width, rect.height};
       horizontalPadding = std::min(horizontalPadding, cell.width / 2);
       const int textSpace = std::max(0, cell.width - 2 * horizontalPadding);
       if (textWidth > textSpace) {

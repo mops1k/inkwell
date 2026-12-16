@@ -77,9 +77,9 @@ for f in $files; do
 done
 echo "TOUCHED_FILES=$(echo "$files" | wc -l) MISMATCHES=$mismatch"
 
-echo "== reverse 0025..0017 -> compare with pre-Q4 tree"
+echo "== reverse 0027 and 0025..0017 -> compare with pre-Q4 tree"
 revfail=0
-for p in $(ls -r "$PATCHES"/00{17,18,19,20,21,22,23,24,25}-*.patch); do
+for p in "$PATCHES"/0027-*.patch $(ls -r "$PATCHES"/00{17,18,19,20,21,22,23,24,25}-*.patch); do
   out=$(cd "$V" && patch -p0 -R < "$p" 2>&1)
   rc=$?
   printf '%-60s reverse rc=%s\n' "$(basename "$p")" "$rc"

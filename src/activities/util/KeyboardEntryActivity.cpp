@@ -27,10 +27,55 @@ void KeyboardEntryActivity::onEnter() {
   rightLongHandled = false;
   savedCursorPos = 0;
   rightStartCursorPos = 0;
+  keyboardHitGeometry_.valid = false;
+  keyboardHitGeometry_.passwordToggleValid = false;
   requestUpdate();
 }
 
 void KeyboardEntryActivity::onExit() { Activity::onExit(); }
+
+bool KeyboardEntryActivity::hitTestKey(const int x, const int y, int& row, int& col) const {
+  const auto& geometry = keyboardHitGeometry_;
+  if (!geometry.valid) return false;
+
+  // The bottom row sits below the content grid and uses its own key widths.
+  if (geometry.bottomKeyHeight > 0 && y >= geometry.bottomRowY && y < geometry.bottomRowY + geometry.bottomKeyHeight) {
+    const int stride = geometry.bottomKeyWidth + geometry.bottomKeySpacing;
+    const int localX = x - geometry.bottomLeftMargin;
+    if (stride <= 0 || geometry.bottomKeyWidth <= 0 || localX < 0) return false;
+    const int index = localX / stride;
+    if (index < 0 || index >= BOTTOM_KEY_COUNT || localX % stride >= geometry.bottomKeyWidth) return false;
+    row = geometry.contentRows;
+    col = index;
+    return true;
+  }
+
+  const int rowStride = geometry.keyHeight + geometry.keySpacing;
+  if (rowStride <= 0) return false;
+  const int localY = y - geometry.keyboardStartY;
+  if (localY < 0) return false;
+  const int contentRow = localY / rowStride;
+  if (contentRow < 0 || contentRow >= geometry.contentRows || localY % rowStride >= geometry.keyHeight) return false;
+
+  const int rowLeft = geometry.urlMode ? geometry.urlLeftMargin : geometry.leftMargin;
+  const int colStride = geometry.keyWidth + geometry.keySpacing;
+  if (colStride <= 0 || geometry.keyWidth <= 0) return false;
+  const int localX = x - rowLeft;
+  if (localX < 0) return false;
+  const int contentCol = localX / colStride;
+  if (contentCol < 0 || contentCol >= geometry.contentCols || localX % colStride >= geometry.keyWidth) return false;
+
+  row = contentRow;
+  col = contentCol;
+  return true;
+}
+
+void KeyboardEntryActivity::exitCursorModeForTouch() {
+  cursorMode = false;
+  togglePos = false;
+  passwordVisible = false;
+  hintVisible = false;
+}
 
 int KeyboardEntryActivity::getContentRowCount() const {
   if (urlMode) return 3;
@@ -357,8 +402,59 @@ void KeyboardEntryActivity::loop() {
   }
 }
 
+bool KeyboardEntryActivity::onTouchTap(const int x, const int y) {
+  const auto& geometry = keyboardHitGeometry_;
+  if (!geometry.valid) return true;
+
+  if (geometry.passwordToggleValid && x >= geometry.passwordToggleX &&
+      x < geometry.passwordToggleX + geometry.passwordToggleWidth && y >= geometry.passwordToggleY &&
+      y < geometry.passwordToggleY + geometry.passwordToggleHeight) {
+    passwordVisible = !passwordVisible;
+    requestUpdate();
+    return true;
+  }
+
+  int row = 0;
+  int col = 0;
+  if (!hitTestKey(x, y, row, col)) return true;
+
+  if (cursorMode) exitCursorModeForTouch();
+  selectedRow = row;
+  selectedCol = col;
+  if (handleKeyPress()) requestUpdate();
+  return true;
+}
+
+bool KeyboardEntryActivity::onTouchLongPress(const int x, const int y) {
+  const auto& geometry = keyboardHitGeometry_;
+  if (!geometry.valid) return true;
+
+  int row = 0;
+  int col = 0;
+  if (!hitTestKey(x, y, row, col)) return true;
+  if (row >= geometry.contentRows) return true;
+
+  const int previousRow = selectedRow;
+  const int previousCol = selectedCol;
+  selectedRow = row;
+  selectedCol = col;
+  const char alternative = getAlternativeChar();
+  if (alternative == '\0') {
+    selectedRow = previousRow;
+    selectedCol = previousCol;
+    return true;
+  }
+
+  if (cursorMode) exitCursorModeForTouch();
+  insertChar(alternative);
+  requestUpdate();
+  return true;
+}
+
 void KeyboardEntryActivity::render(RenderLock&&) {
   renderer.clearScreen();
+  keyboardHitGeometry_.valid = false;
+  keyboardHitGeometry_.passwordToggleValid = false;
 
   const Rect contentRect = UITheme::getContentRect(renderer, true, gpio.deviceIsX3());
   const int pageWidth = contentRect.width;
@@ -510,6 +606,11 @@ void KeyboardEntryActivity::render(RenderLock&&) {
     const int toggleWidth = renderer.getTextWidth(UI_12_FONT_ID, toggleLabel);
     const int toggleX = contentX + pageWidth - effectiveMargin - toggleWidth;
     const int toggleY = inputStartY + inputHeight;
+    keyboardHitGeometry_.passwordToggleX = toggleX - 2;
+    keyboardHitGeometry_.passwordToggleY = toggleY;
+    keyboardHitGeometry_.passwordToggleWidth = toggleWidth + 5;
+    keyboardHitGeometry_.passwordToggleHeight = lineHeight + 3;
+    keyboardHitGeometry_.passwordToggleValid = true;
     const bool toggleSelected = cursorMode && togglePos;
 
     if (toggleSelected) {
@@ -737,6 +838,22 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   GUI.drawSideButtonHints(renderer, ">", "<");
 
   renderer.displayBuffer();
+
+  keyboardHitGeometry_.keyWidth = keyWidth;
+  keyboardHitGeometry_.keyHeight = keyHeight;
+  keyboardHitGeometry_.keySpacing = keySpacing;
+  keyboardHitGeometry_.contentRows = contentRows;
+  keyboardHitGeometry_.contentCols = contentCols;
+  keyboardHitGeometry_.leftMargin = leftMargin;
+  keyboardHitGeometry_.urlLeftMargin = urlLeftMargin;
+  keyboardHitGeometry_.keyboardStartY = keyboardStartY;
+  keyboardHitGeometry_.bottomLeftMargin = bottomLeftMargin;
+  keyboardHitGeometry_.bottomKeyWidth = bottomKeyWidth;
+  keyboardHitGeometry_.bottomKeyHeight = bottomKeyHeight;
+  keyboardHitGeometry_.bottomKeySpacing = bkSpacing;
+  keyboardHitGeometry_.bottomRowY = bottomRowY;
+  keyboardHitGeometry_.urlMode = urlMode;
+  keyboardHitGeometry_.valid = keyWidth > 0 && keyHeight > 0 && contentRows > 0 && contentCols > 0;
 }
 
 void KeyboardEntryActivity::onComplete(std::string text) {

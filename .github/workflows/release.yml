@@ -31,7 +31,7 @@ on:
         default: false
         type: boolean
       hardware_tested:
-        description: "Set hardware_tested in firmware-manifest.json (image already runs on a real X3/X4)"
+        description: "Set hardware_tested in firmware-manifest.json (all images already run on real X3/X4/X4 Pro hardware)"
         required: false
         default: false
         type: boolean
@@ -109,9 +109,9 @@ jobs:
 
       - name: Build release firmware
         env:
-          # Read by scripts/git_branch.py for the gh_release environment.
+          # Read by scripts/git_branch.py for the gh_release environments.
           CROSSPOINT_RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: pio run -e gh_release
+        run: pio run -e gh_release -e x4pro-gh_release
 
       - name: Collect release assets and checksum
         id: assets
@@ -124,19 +124,35 @@ jobs:
           test -s "$IMAGE"
           mkdir -p dist
 
-          # One image for X3 and X4: both FreeInk profiles are compiled in and the
-          # board is detected at runtime, so the model-named files upstream ships
-          # are aliases of the same bytes. `firmware.bin` keeps tooling that
-          # expects the upstream name working.
+          # X3 and X4 share this C3 image: both FreeInk profiles are compiled in
+          # and the board is detected at runtime, so the model-named files are
+          # aliases of the same bytes. `firmware.bin` keeps upstream tooling
+          # working, but it must stay the C3 image.
           cp "$IMAGE" "dist/inkwell-${VERSION}.bin"
           cp "$IMAGE" "dist/firmware.bin"
           cp "$IMAGE" "dist/firmware-x3.bin"
           cp "$IMAGE" "dist/firmware-x4.bin"
 
-          # Debug/verification artifacts, same set as upstream publishes.
+          # X4 Pro is a separate ESP32-S3 image (16 MB flash / partitions-x4pro).
+          S3_BUILD=.pio/build/x4pro-gh_release
+          S3_IMAGE="${S3_BUILD}/firmware.bin"
+          test -s "$S3_IMAGE"
+          cp "$S3_IMAGE" "dist/inkwell-${VERSION}-x4pro.bin"
+          cp "$S3_IMAGE" "dist/firmware-x4pro.bin"
+
+          # Debug/verification artifacts, same set as upstream publishes, plus
+          # the S3 set under an -x4pro suffix so the two images never collide.
           for artifact in bootloader.bin partitions.bin firmware.elf firmware.map; do
             test -s "${BUILD}/${artifact}"
             cp "${BUILD}/${artifact}" "dist/${artifact}"
+          done
+          for artifact in bootloader.bin partitions.bin; do
+            test -s "${S3_BUILD}/${artifact}"
+            cp "${S3_BUILD}/${artifact}" "dist/${artifact%.bin}-x4pro.bin"
+          done
+          for artifact in firmware.elf firmware.map; do
+            test -s "${S3_BUILD}/${artifact}"
+            cp "${S3_BUILD}/${artifact}" "dist/firmware-x4pro.${artifact#firmware.}"
           done
 
           (cd dist && sha256sum ./*.bin > SHA256SUMS)
@@ -157,6 +173,7 @@ jobs:
             --version "${VERSION}" \
             --source-commit "$(git rev-parse HEAD)" \
             --devices X3 X4 \
+            --x4pro-primary "inkwell-${VERSION}-x4pro.bin" \
             --hardware-tested "${HARDWARE_TESTED}"
           cat dist/firmware-manifest.json
 

@@ -1,0 +1,297 @@
+--- hw/xtensa/esp32s3.c
++++ hw/xtensa/esp32s3.c
+@@ -29,6 +29,7 @@
+ #include "target/xtensa/cpu.h"
+ 
+ #include "hw/misc/esp32s3_rtc_cntl.h"
++#include "hw/misc/esp32s3_sens.h"
+ #include "hw/xtensa/esp32s3_intc.h"
+ 
+ #include "hw/sd/dwc_sdmmc.h"
+@@ -69,6 +70,13 @@
+ 
+ #include "hw/misc/esp32c3_jtag.h"
+ #include "hw/display/esp_rgb.h"
++#include "hw/ssi/esp32s3_gpspi.h"
++#include "hw/display/xteink_x4pro_panel.h"
++#include "hw/i2c/esp32_i2c.h"
++#include "hw/i2c/gt911.h"
++#include "hw/i2c/xteink_x4pro_i2c.h"
++#include "hw/misc/esp32_ledc.h"
++#include "chardev/char.h"
+ 
+ #define TYPE_ESP32S3_SOC "xtensa.esp32s3"
+ #define ESP32S3_SOC(obj) OBJECT_CHECK(Esp32s3SocState, (obj), TYPE_ESP32S3_SOC)
+@@ -127,6 +135,7 @@ typedef struct Esp32s3SocState {
+     Esp32S3TWAIState twai;
+ 
+     Esp32s3RtcCntlState rtc_cntl;
++    Esp32S3SensState sens;
+ 
+     BusState rtc_bus;
+     BusState periph_bus;
+@@ -387,7 +396,8 @@ static void esp32s3_init_spi_flash(Esp32s3SocState *ms, BlockBackend* blk)
+                                 qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0));
+ }
+ 
+-static void esp32s3_machine_init_psram(Esp32s3SocState *ms, uint32_t size_mbytes)
++static void esp32s3_machine_init_psram(Esp32s3SocState *ms, uint32_t size_mbytes,
++                                       bool octal)
+ {
+     /* PSRAM attached to SPI1, CS1 */
+     DeviceState *spi_master = DEVICE(&ms->spi1);
+@@ -395,6 +405,11 @@ static void esp32s3_machine_init_psram(Esp32s3SocState *ms, uint32_t size_mbytes
+     DeviceState *psram = qdev_new(TYPE_SSI_PSRAM);
+     qdev_prop_set_uint32(psram, "size_mbytes", size_mbytes);
+     qdev_prop_set_uint8(psram, "cs", 1);
++    /* ESP32-S3 with 8 MB PSRAM (e.g. the Xteink X4 Pro board) uses the octal
++     * APS6408 part. The generic ssi_psram model supports it via is_octal; the
++     * machine leaves the default off for boards with quad PSRAM and enables it
++     * with -machine esp32s3,psram-octal=on. */
++    qdev_prop_set_bit(psram, "is_octal", octal);
+     qdev_realize(psram, spi_bus, &error_fatal);
+     ms->psram = SSI_PSRAM(psram);
+     qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 1,
+@@ -422,6 +437,16 @@ struct Esp32s3MachineState {
+ 
+     Esp32s3SocState esp32s3;
+     DeviceState *flash_dev;
++    ESP32S3GpspiState gpspi2;
++    Esp32I2CState i2c;
++    Esp32LEDCState ledc;
++    DeviceState *panel;
++    DeviceState *touch;
++    bool psram_octal;
++    /* Optional board wiring: chardev IDs from -machine esp32s3,xteink-panel=...
++     * and xteink-touch=... */
++    char *panel_chr_id;
++    char *touch_chr_id;
+ };
+ #define TYPE_ESP32S3_MACHINE MACHINE_TYPE_NAME("esp32s3")
+ 
+@@ -510,6 +535,11 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+     qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
+     esp32s3_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
+ 
++    /* SENS holds the RTC-controlled SAR ADC oneshot registers. */
++    qdev_realize(DEVICE(&s->sens), &s->rtc_bus, &error_fatal);
++    memory_region_add_subregion_overlap(sys_mem, DR_REG_SENS_BASE,
++                                        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->sens), 0), 1);
++
+     qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_DIG_RESET_GPIO, 0,
+                                 qdev_get_gpio_in_named(dev, ESP32S3_RTC_DIG_RESET_GPIO, 0));
+     qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32S3_RTC_CLK_UPDATE_GPIO, 0,
+@@ -658,6 +688,7 @@ static void esp32s3_soc_init(Object *obj)
+     object_initialize_child(obj, "intmatrix", &s->intmatrix, TYPE_ESP32S3_INTMATRIX);
+ 
+     object_initialize_child(obj, "rtc_cntl", &s->rtc_cntl, TYPE_ESP32S3_RTC_CNTL);
++    object_initialize_child(obj, "sens", &s->sens, TYPE_ESP32S3_SENS);
+ 
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_dig_reset,  ESP32S3_RTC_DIG_RESET_GPIO, 1);
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_reset,  ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
+@@ -731,6 +762,10 @@ static void esp32s3_machine_init(MachineState *machine)
+     MemoryRegion *sys_mem = get_system_memory();
+     Esp32s3MachineState *ms = ESP32S3_MACHINE(machine);
+     object_initialize_child(OBJECT(ms), "soc", &ms->esp32s3, TYPE_ESP32S3_SOC);
++    object_initialize_child(OBJECT(ms), "gpspi2", &ms->gpspi2,
++                            TYPE_ESP32S3_GPSPI);
++    object_initialize_child(OBJECT(ms), "i2c", &ms->i2c, TYPE_ESP32_I2C);
++    object_initialize_child(OBJECT(ms), "ledc", &ms->ledc, TYPE_ESP32_LEDC);
+     Esp32s3SocState *ss = ESP32S3_SOC(&ms->esp32s3);
+ 
+     MemoryRegion *dram = g_new(MemoryRegion, 1);
+@@ -801,7 +836,8 @@ static void esp32s3_machine_init(MachineState *machine)
+             esp32s3_init_spi_flash(ss, blk);
+         }
+         if (machine->ram_size > 0) {
+-            esp32s3_machine_init_psram(ss, (uint32_t) (machine->ram_size / MiB));
++            esp32s3_machine_init_psram(ss, (uint32_t) (machine->ram_size / MiB),
++                                       ms->psram_octal);
+         }
+     }
+ 
+@@ -889,6 +925,14 @@ static void esp32s3_machine_init(MachineState *machine)
+         sysbus_realize(SYS_BUS_DEVICE(&ss->gpio), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_GPIO_BASE, mr, 0);
++        /* The generic ESP32 GPIO model maps GPIO0 at offset 0 of its IO_MUX
++         * region, while on the ESP32-S3 IO_MUX_GPIO0_REG is at base+0x04.
++         * Shift the region so the model's addr/4 pin index stays correct. */
++        MemoryRegion *iomux = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->gpio), 1);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE + 0x04,
++                                            iomux, 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
++                           qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
+     }
+ 
+     {
+@@ -1002,7 +1046,91 @@ static void esp32s3_machine_init(MachineState *machine)
+     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.rmt", DR_REG_RMT_BASE, 0x1000);
+     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
+ 
+-    
++    /* Xteink X4 Pro board peripherals: shared I2C bus (GT911 touch, CW2017
++     * gauge, BM8563 RTC), GPSPI2 panel, and the warm/cold frontlight LEDC. */
++    {
++        DeviceState *intm = DEVICE(&ss->intmatrix);
++        DeviceState *gpio_dev = DEVICE(&ss->gpio);
++        I2CBus *i2c_bus;
++        SSIBus *spi_bus;
++        DeviceState *chip;
++        DeviceState *panel;
++        Chardev *chr;
++
++        /* I2C controller: the S3 uses the I2C v2 command encoding (READ=3,
++         * STOP=2, RESTART=6), same opcode map as the C3. */
++        qdev_prop_set_bit(DEVICE(&ms->i2c), "riscv-cmd-encoding", true);
++        sysbus_realize(SYS_BUS_DEVICE(&ms->i2c), &error_fatal);
++        memory_region_add_subregion_overlap(
++            sys_mem, DR_REG_I2C_EXT_BASE,
++            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->i2c), 0), 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ms->i2c), 0,
++                           qdev_get_gpio_in(intm, ETS_I2C_EXT0_INTR_SOURCE));
++        i2c_bus = I2C_BUS(qdev_get_child_bus(DEVICE(&ms->i2c), "i2c"));
++
++        /* GT911 touch at 0x5D on the shared bus. */
++        ms->touch = qdev_new(TYPE_GT911);
++        qdev_prop_set_uint8(ms->touch, "address", 0x5d);
++        if (ms->touch_chr_id && *ms->touch_chr_id) {
++            chr = qemu_chr_find(ms->touch_chr_id);
++            if (!chr) {
++                error_setg(&error_fatal,
++                           "xteink-touch: no chardev with id \"%s\"",
++                           ms->touch_chr_id);
++            }
++            qdev_prop_set_chr(ms->touch, "chardev", chr);
++        }
++        qdev_realize_and_unref(ms->touch, BUS(i2c_bus), &error_fatal);
++
++        /* CW2017 fuel gauge at 0x63. */
++        chip = qdev_new(TYPE_CW2017);
++        qdev_prop_set_uint8(chip, "address", 0x63);
++        qdev_realize_and_unref(chip, BUS(i2c_bus), &error_fatal);
++
++        /* BM8563 RTC at 0x51. */
++        chip = qdev_new(TYPE_BM8563);
++        qdev_prop_set_uint8(chip, "address", 0x51);
++        qdev_realize_and_unref(chip, BUS(i2c_bus), &error_fatal);
++
++        /* GPSPI2 (FSPI) drives the SSD1677 panel. */
++        sysbus_realize(SYS_BUS_DEVICE(&ms->gpspi2), &error_fatal);
++        memory_region_add_subregion_overlap(
++            sys_mem, DR_REG_SPI2_BASE,
++            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->gpspi2), 0), 1);
++        spi_bus = (SSIBus *)qdev_get_child_bus(DEVICE(&ms->gpspi2), "spi");
++        panel = qdev_new(TYPE_XTEINK_X4PRO_PANEL);
++        if (ms->panel_chr_id && *ms->panel_chr_id) {
++            chr = qemu_chr_find(ms->panel_chr_id);
++            if (!chr) {
++                error_setg(&error_fatal,
++                           "xteink-panel: no chardev with id \"%s\"",
++                           ms->panel_chr_id);
++            }
++            qdev_prop_set_chr(panel, "chardev", chr);
++        }
++        qdev_realize_and_unref(panel, BUS(spi_bus), &error_fatal);
++        ms->panel = panel;
++        qdev_connect_gpio_out(gpio_dev, 13,
++                              qdev_get_gpio_in_named(panel, SSI_GPIO_CS, 0));
++        qdev_connect_gpio_out(gpio_dev, 18,
++                              qdev_get_gpio_in_named(
++                                  panel, XTEINK_X4PRO_PANEL_GPIO_DC, 0));
++        qdev_connect_gpio_out(gpio_dev, 14,
++                              qdev_get_gpio_in_named(
++                                  panel, XTEINK_X4PRO_PANEL_GPIO_RST, 0));
++        qdev_connect_gpio_out_named(panel, XTEINK_X4PRO_PANEL_GPIO_BUSY, 0,
++                                    qdev_get_gpio_in(gpio_dev, 6));
++        /* Deselect until the firmware drives CS: an SSI peripheral's CS state
++         * starts asserted. */
++        qemu_irq_raise(qdev_get_gpio_in_named(panel, SSI_GPIO_CS, 0));
++
++        /* LEDC for the warm/cold frontlight (GPIO8/GPIO9). */
++        sysbus_realize(SYS_BUS_DEVICE(&ms->ledc), &error_fatal);
++        memory_region_add_subregion_overlap(
++            sys_mem, DR_REG_LEDC_BASE,
++            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 0), 1);
++    }
++
+     esp32s3_machine_init_sd(ss);
+ 
+     /* Need MMU initialized prior to ELF loading,
+@@ -1104,6 +1232,56 @@ static ram_addr_t esp32s3_fixup_ram_size(ram_addr_t requested_size)
+     return size;
+ }
+ 
++static bool esp32s3_machine_get_psram_octal(Object *obj, Error **errp)
++{
++    Esp32s3MachineState *s = ESP32S3_MACHINE(obj);
++
++    return s->psram_octal;
++}
++
++static void esp32s3_machine_set_psram_octal(Object *obj, bool value,
++                                            Error **errp)
++{
++    Esp32s3MachineState *s = ESP32S3_MACHINE(obj);
++
++    s->psram_octal = value;
++}
++
++/* Machine properties are QOM string properties (machines are not TYPE_DEVICE)
++ * so -machine esp32s3,xteink-panel=<chardev-id> resolves through the string
++ * setter. Both are optional. */
++static char *esp32s3_machine_get_panel(Object *obj, Error **errp)
++{
++    Esp32s3MachineState *s = ESP32S3_MACHINE(obj);
++
++    return g_strdup(s->panel_chr_id ? s->panel_chr_id : "");
++}
++
++static void esp32s3_machine_set_panel(Object *obj, const char *value,
++                                      Error **errp)
++{
++    Esp32s3MachineState *s = ESP32S3_MACHINE(obj);
++
++    g_free(s->panel_chr_id);
++    s->panel_chr_id = g_strdup(value);
++}
++
++static char *esp32s3_machine_get_touch(Object *obj, Error **errp)
++{
++    Esp32s3MachineState *s = ESP32S3_MACHINE(obj);
++
++    return g_strdup(s->touch_chr_id ? s->touch_chr_id : "");
++}
++
++static void esp32s3_machine_set_touch(Object *obj, const char *value,
++                                      Error **errp)
++{
++    Esp32s3MachineState *s = ESP32S3_MACHINE(obj);
++
++    g_free(s->touch_chr_id);
++    s->touch_chr_id = g_strdup(value);
++}
++
+ /* Initialize machine type */
+ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+ {
+@@ -1114,6 +1292,19 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+     mc->default_cpus = 2;
+     mc->default_ram_size = 0;
+     mc->fixup_ram_size = esp32s3_fixup_ram_size;
++    object_class_property_add_bool(oc, "psram-octal",
++                                   esp32s3_machine_get_psram_octal,
++                                   esp32s3_machine_set_psram_octal);
++    /* Frame sink for the X4 Pro panel and touch-event chardev:
++     *   -chardev file,id=xteink-panel,path=build/qemu/frame.bin
++     *   -chardev socket,id=xteink-touch,...,server=on,wait=off
++     *   -machine esp32s3,psram-octal=on,xteink-panel=xteink-panel,xteink-touch=xteink-touch */
++    object_class_property_add_str(oc, "xteink-panel",
++                                  esp32s3_machine_get_panel,
++                                  esp32s3_machine_set_panel);
++    object_class_property_add_str(oc, "xteink-touch",
++                                  esp32s3_machine_get_touch,
++                                  esp32s3_machine_set_touch);
+ }
+ 
+ static const TypeInfo esp32s3_info = {

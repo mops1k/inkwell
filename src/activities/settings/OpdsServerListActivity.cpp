@@ -142,6 +142,17 @@ void OpdsServerListActivity::handleSelection() {
   }
 }
 
+bool OpdsServerListActivity::onTouchTap(const int x, const int y) {
+  const auto& geometry = listHitGeometry_;
+  if (!geometry.valid) return true;
+  const Rect rect{geometry.x, geometry.y, geometry.width, geometry.height};
+  const int index = UITheme::listRowIndexAt(rect, geometry.itemCount, geometry.selectedIndex, geometry.rowHeight, x, y);
+  if (index < 0 || index >= getItemCount()) return true;
+  selectedIndex = index;
+  handleSelection();
+  return true;
+}
+
 void OpdsServerListActivity::render(RenderLock&&) {
   renderer.clearScreen();
 
@@ -155,6 +166,7 @@ void OpdsServerListActivity::render(RenderLock&&) {
   const int contentHeight = pageHeight - contentTop - metrics.buttonHintsHeight - metrics.verticalSpacing * 2;
   const int itemCount = getItemCount();
 
+  listHitGeometry_ = {};
   if (itemCount == 0) {
     renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_NO_SERVERS));
   } else {
@@ -163,8 +175,19 @@ void OpdsServerListActivity::render(RenderLock&&) {
 
     // Primary label: server name (falling back to URL if unnamed).
     // Secondary label: server URL (shown as subtitle when name is set).
+    const Rect listRect{0, contentTop, pageWidth, contentHeight};
+    const int rowHeight = metrics.listWithSubtitleRowHeight;
+    listHitGeometry_.x = listRect.x;
+    listHitGeometry_.y = listRect.y;
+    listHitGeometry_.width = listRect.width;
+    listHitGeometry_.height = listRect.height;
+    listHitGeometry_.rowHeight = rowHeight;
+    listHitGeometry_.itemCount = itemCount;
+    listHitGeometry_.selectedIndex = selectedIndex;
+    listHitGeometry_.valid = itemCount > 0 && rowHeight > 0 && contentHeight >= rowHeight;
+
     GUI.drawList(
-        renderer, Rect{0, contentTop, pageWidth, contentHeight}, itemCount, selectedIndex,
+        renderer, listRect, itemCount, selectedIndex,
         [&servers, serverCount](int index) -> std::string {
           if (index < serverCount) {
             const auto& server = servers[index];

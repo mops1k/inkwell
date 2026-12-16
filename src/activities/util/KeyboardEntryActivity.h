@@ -33,6 +33,8 @@ class KeyboardEntryActivity : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool onTouchTap(int x, int y) override;
+  bool onTouchLongPress(int x, int y) override;
 
  private:
   std::string title;
@@ -71,8 +73,37 @@ class KeyboardEntryActivity : public Activity {
   bool hintVisible = false;
   unsigned long hintShowTime = 0;
 
+  // Geometry captured by render() so a tap resolves against the keys currently on
+  // screen, including URL-mode and password-toggle layouts.
+  struct KeyboardHitGeometry {
+    int keyWidth = 0;
+    int keyHeight = 0;
+    int keySpacing = 0;
+    int contentRows = 0;
+    int contentCols = 0;
+    int leftMargin = 0;
+    int urlLeftMargin = 0;
+    int keyboardStartY = 0;
+    int bottomLeftMargin = 0;
+    int bottomKeyWidth = 0;
+    int bottomKeyHeight = 0;
+    int bottomKeySpacing = 0;
+    int bottomRowY = 0;
+    bool urlMode = false;
+    bool valid = false;
+
+    int passwordToggleX = 0;
+    int passwordToggleY = 0;
+    int passwordToggleWidth = 0;
+    int passwordToggleHeight = 0;
+    bool passwordToggleValid = false;
+  };
+  KeyboardHitGeometry keyboardHitGeometry_;
+
   void onComplete(std::string text);
   void onCancel();
+  bool hitTestKey(int x, int y, int& row, int& col) const;
+  void exitCursorModeForTouch();
 
   static constexpr uint16_t LONG_PRESS_MS = 500;
   static constexpr uint16_t DEL_LONG_PRESS_MS = 1500;

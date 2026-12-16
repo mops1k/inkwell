@@ -256,7 +256,9 @@ void EpubReaderMenuActivity::buildMenuItems(bool hasFootnotes, bool hasStarredPa
           [](const void* ctx) -> uint8_t {
             return static_cast<const EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.darkness + 1;
           },
-          [](void* ctx, uint8_t v) { static_cast<EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.darkness = v - 1; })
+          [](void* ctx, uint8_t v) {
+            static_cast<EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.darkness = v - 1;
+          })
           .withSubmenu(StrId::STR_READER_OVERRIDES)
           .withSelectorActivity());
 
@@ -362,13 +364,16 @@ void EpubReaderMenuActivity::buildMenuItems(bool hasFootnotes, bool hasStarredPa
 
   const auto addTextToggle = [this]<int8_t BookTextOverrides::* Field>(StrId label) {
     menuItems.push_back(SettingInfo::DynamicEnumCtx(
-        label, {StrId::STR_DEFAULT_VALUE, StrId::STR_STATE_ON, StrId::STR_STATE_OFF}, this,
-        [](const void* ctx) -> uint8_t {
-          return threeStateSlotFromOverride(static_cast<const EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.*Field);
-        },
-        [](void* ctx, uint8_t slot) {
-          static_cast<EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.*Field = threeStateOverrideFromSlot(slot);
-        }).withSubmenu(StrId::STR_READER_OVERRIDES));
+                            label, {StrId::STR_DEFAULT_VALUE, StrId::STR_STATE_ON, StrId::STR_STATE_OFF}, this,
+                            [](const void* ctx) -> uint8_t {
+                              return threeStateSlotFromOverride(
+                                  static_cast<const EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.*Field);
+                            },
+                            [](void* ctx, uint8_t slot) {
+                              static_cast<EpubReaderMenuActivity*>(ctx)->pendingTextOverrides.*Field =
+                                  threeStateOverrideFromSlot(slot);
+                            })
+                            .withSubmenu(StrId::STR_READER_OVERRIDES));
   };
   addTextToggle.operator()<&BookTextOverrides::paragraphSpacing>(StrId::STR_EXTRA_SPACING);
   if (renderer.isX3()) {
@@ -517,8 +522,9 @@ void EpubReaderMenuActivity::onActionSelected(int index) {
   if (item.nameId == StrId::STR_SCREEN_MARGIN_BOTTOM) margin = &pendingTextOverrides.bottomMargin;
   if (margin) {
     const int first = item.nameId == StrId::STR_SCREEN_MARGIN ? CrossPointSettings::SCREEN_MARGIN_STEP : 0;
-    *margin = *margin < 0 ? first : *margin >= CrossPointSettings::MAX_SCREEN_MARGIN
-                                      ? -1 : *margin + CrossPointSettings::SCREEN_MARGIN_STEP;
+    *margin = *margin < 0                                        ? first
+              : *margin >= CrossPointSettings::MAX_SCREEN_MARGIN ? -1
+                                                                 : *margin + CrossPointSettings::SCREEN_MARGIN_STEP;
     requestUpdate();
     return;
   }
@@ -587,10 +593,17 @@ std::string EpubReaderMenuActivity::getItemValueString(int index) const {
   if (item.nameId == StrId::STR_FONT_SIZE) return fontSizeValueLabel();
   int margin = -1;
   switch (item.nameId) {
-    case StrId::STR_SCREEN_MARGIN: margin = pendingTextOverrides.sideMargin; break;
-    case StrId::STR_SCREEN_MARGIN_TOP: margin = pendingTextOverrides.topMargin; break;
-    case StrId::STR_SCREEN_MARGIN_BOTTOM: margin = pendingTextOverrides.bottomMargin; break;
-    default: break;
+    case StrId::STR_SCREEN_MARGIN:
+      margin = pendingTextOverrides.sideMargin;
+      break;
+    case StrId::STR_SCREEN_MARGIN_TOP:
+      margin = pendingTextOverrides.topMargin;
+      break;
+    case StrId::STR_SCREEN_MARGIN_BOTTOM:
+      margin = pendingTextOverrides.bottomMargin;
+      break;
+    default:
+      break;
   }
   if (item.nameId == StrId::STR_SCREEN_MARGIN || item.nameId == StrId::STR_SCREEN_MARGIN_TOP ||
       item.nameId == StrId::STR_SCREEN_MARGIN_BOTTOM) {
@@ -929,15 +942,22 @@ void EpubReaderMenuActivity::prepareTabs() {
     }
     TextTab destination = TextTab::Style;
     switch (item.nameId) {
-      case StrId::STR_FONT_FAMILY: destination = TextTab::Font; break;
-      case StrId::STR_FONT_SIZE: destination = TextTab::Size; break;
+      case StrId::STR_FONT_FAMILY:
+        destination = TextTab::Font;
+        break;
+      case StrId::STR_FONT_SIZE:
+        destination = TextTab::Size;
+        break;
       case StrId::STR_PARA_ALIGNMENT:
       case StrId::STR_SCREEN_MARGIN:
       case StrId::STR_SCREEN_MARGIN_TOP:
       case StrId::STR_SCREEN_MARGIN_BOTTOM:
       case StrId::STR_LINE_SPACING:
-      case StrId::STR_EXTRA_SPACING: destination = TextTab::Layout; break;
-      default: break;
+      case StrId::STR_EXTRA_SPACING:
+        destination = TextTab::Layout;
+        break;
+      default:
+        break;
     }
     item.submenu = StrId::STR_NONE_OPT;
     textTabItems[static_cast<size_t>(destination)].push_back(std::move(item));
@@ -949,10 +969,10 @@ void EpubReaderMenuActivity::prepareTabs() {
     });
   };
   sortSettings(TextTab::Layout, {StrId::STR_PARA_ALIGNMENT, StrId::STR_SCREEN_MARGIN, StrId::STR_SCREEN_MARGIN_TOP,
-                                StrId::STR_SCREEN_MARGIN_BOTTOM, StrId::STR_LINE_SPACING, StrId::STR_EXTRA_SPACING});
+                                 StrId::STR_SCREEN_MARGIN_BOTTOM, StrId::STR_LINE_SPACING, StrId::STR_EXTRA_SPACING});
   sortSettings(TextTab::Style, {StrId::STR_BIONIC_READING, StrId::STR_HYPHENATION, StrId::STR_EMBEDDED_STYLE,
-                               StrId::STR_TEXT_AA, StrId::STR_TEXT_DARKNESS, StrId::STR_FONT_SIZE_NORMALIZATION,
-                               StrId::STR_GUIDE_DOTS, StrId::STR_FAST_AA});
+                                StrId::STR_TEXT_AA, StrId::STR_TEXT_DARKNESS, StrId::STR_FONT_SIZE_NORMALIZATION,
+                                StrId::STR_GUIDE_DOTS, StrId::STR_FAST_AA});
   appearance = std::move(textMenu);
 
   for (auto& items : tabItems) {
@@ -971,7 +991,8 @@ int EpubReaderMenuActivity::tabCount() const {
 }
 
 const char* EpubReaderMenuActivity::currentTabLabel(size_t index) const {
-  constexpr StrId textLabels[] = {StrId::STR_FONT_TAB, StrId::STR_SIZE_TAB, StrId::STR_LAYOUT_TAB, StrId::STR_STYLE_TAB};
+  constexpr StrId textLabels[] = {StrId::STR_FONT_TAB, StrId::STR_SIZE_TAB, StrId::STR_LAYOUT_TAB,
+                                  StrId::STR_STYLE_TAB};
   return inTextOverrides() ? I18N.get(textLabels[index]) : tabLabel(static_cast<Tab>(index));
 }
 
@@ -1034,7 +1055,7 @@ void EpubReaderMenuActivity::switchTab() {
   showTab(static_cast<Tab>(next));
 }
 
-void EpubReaderMenuActivity::renderTabBar(const Rect& rect) const {
+void EpubReaderMenuActivity::renderTabBar(const Rect& rect) {
   const int count = tabCount();
   const int sidePadding = inTextOverrides() ? 0 : UITheme::getInstance().getMetrics().contentSidePadding;
   const int tabsX = rect.x + sidePadding;
@@ -1043,9 +1064,12 @@ void EpubReaderMenuActivity::renderTabBar(const Rect& rect) const {
   const int fontId = UI_10_FONT_ID;
   const int textHeight = renderer.getTextHeight(fontId);
 
+  tabHitCells_.clear();
+  tabHitCells_.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; i++) {
     const int x = tabsX + i * cellWidth;
     const int width = (i == count - 1) ? tabsX + tabsWidth - x : cellWidth;
+    tabHitCells_.push_back(TabHitCell{x, rect.y, width, rect.height, i});
     const bool active = i == (inTextOverrides() ? static_cast<int>(textTab) : static_cast<int>(tab));
     const bool focused = active && selectedIndex == -1;
     if (focused && inTextOverrides()) {
@@ -1112,6 +1136,60 @@ void EpubReaderMenuActivity::loop() {
   });
 }
 
+bool EpubReaderMenuActivity::onTouchTap(const int x, const int y) {
+  // Tapping the reader page above this bottom-sheet popup dismisses it, just
+  // like Back.
+  if (y < overlayPanelTop_) {
+    onBackPressed();
+    return true;
+  }
+  for (const auto& cell : tabHitCells_) {
+    if (cell.width <= 0 || x < cell.x || x >= cell.x + cell.width || y < cell.y || y >= cell.y + cell.height) {
+      continue;
+    }
+    if (inTextOverrides()) {
+      showTextTab(static_cast<TextTab>(cell.index));
+    } else {
+      showTab(static_cast<Tab>(cell.index));
+    }
+    return true;
+  }
+  if (textTab == TextTab::Font || textTab == TextTab::Size) {
+    if (!listHitGeometry_.valid) return true;
+    const Rect rect{listHitGeometry_.x, listHitGeometry_.y, listHitGeometry_.width, listHitGeometry_.height};
+    const int index = UITheme::listRowIndexAt(rect, listHitGeometry_.itemCount, listHitGeometry_.selectedIndex,
+                                              listHitGeometry_.rowHeight, x, y);
+    if (index >= 0 && index < static_cast<int>(menuItems.size())) {
+      selectedIndex = index;
+      selectTextChoice(index);
+    }
+    return true;
+  }
+  if (listHitGeometry_.valid) {
+    const Rect rect{listHitGeometry_.x, listHitGeometry_.y, listHitGeometry_.width, listHitGeometry_.height};
+    const int index = UITheme::listRowIndexAt(rect, listHitGeometry_.itemCount, listHitGeometry_.selectedIndex,
+                                              listHitGeometry_.rowHeight, x, y);
+    if (index >= 0 && index < static_cast<int>(menuItems.size())) {
+      const auto& item = menuItems[index];
+      if (!item.isSeparator && !UITheme::isSeparatorTitle(item.getTitle())) {
+        selectedIndex = index;
+        if (item.type == SettingType::ENUM) {
+          // Touch on a setting with choices opens the chooser, like the main
+          // Settings screen; inline cycling is a physical-button convenience.
+          startActivityForResult(std::make_unique<EnumSelectionActivity>(renderer, mappedInput, item, nullptr, 0,
+                                                                         /*overlayPanel=*/true),
+                                 [this](const ActivityResult&) { requestUpdate(); });
+          return true;
+        }
+        toggleCurrentItem();
+        return true;
+      }
+    }
+    return true;
+  }
+  return MenuListActivity::onTouchTap(x, y);
+}
+
 void EpubReaderMenuActivity::render(RenderLock&&) {
   // Overlay the menu on the displayed reader page. Only the lower three
   // quarters are cleared, so the top quarter remains readable as context.
@@ -1119,6 +1197,7 @@ void EpubReaderMenuActivity::render(RenderLock&&) {
   const int screenWidth = renderer.getScreenWidth();
   const int screenHeight = renderer.getScreenHeight();
   const int panelTop = screenHeight / 4;
+  overlayPanelTop_ = panelTop;
 
   Rect contentRect = UITheme::getContentRect(renderer, true, false);
   const int contentBottom = contentRect.y + contentRect.height;
@@ -1180,21 +1259,31 @@ void EpubReaderMenuActivity::render(RenderLock&&) {
                                        renderer.getLineHeight(UI_10_FONT_ID), BaseTheme::toggleSwitchHeight);
   const Rect list{contentRect.x, startY, contentRect.width, listHeight};
   if (textTab == TextTab::Font || textTab == TextTab::Size) {
-    GUI.drawList(renderer, list, static_cast<int>(menuItems.size()), selectedIndex,
-                 [this](int index) { return textChoiceTitle(index); }, nullptr, nullptr,
-                 [this](int index) -> std::string {
-                   if (textTab == TextTab::Font) {
-                     const auto& font = textTabItems[static_cast<size_t>(TextTab::Font)].front();
-                     return index == font.callValueGetter() ? tr(STR_SELECTED) : "";
-                   }
-                   if (index == 0) {
-                     if (pendingTextOverrides.numericSizes < 0) return tr(STR_DEFAULT_VALUE);
-                     return numericSizes() ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
-                   }
-                   const auto slot = reader_font_size::overrideSizeSlot(
-                       pendingFontSizeOverride, pendingFontPointSizeOverride, numericSizes(), fontSizePoints);
-                   return index - 1 == slot ? tr(STR_SELECTED) : "";
-                 }, true, rowHeight);
+    GUI.drawList(
+        renderer, list, static_cast<int>(menuItems.size()), selectedIndex,
+        [this](int index) { return textChoiceTitle(index); }, nullptr, nullptr,
+        [this](int index) -> std::string {
+          if (textTab == TextTab::Font) {
+            const auto& font = textTabItems[static_cast<size_t>(TextTab::Font)].front();
+            return index == font.callValueGetter() ? tr(STR_SELECTED) : "";
+          }
+          if (index == 0) {
+            if (pendingTextOverrides.numericSizes < 0) return tr(STR_DEFAULT_VALUE);
+            return numericSizes() ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+          }
+          const auto slot = reader_font_size::overrideSizeSlot(pendingFontSizeOverride, pendingFontPointSizeOverride,
+                                                               numericSizes(), fontSizePoints);
+          return index - 1 == slot ? tr(STR_SELECTED) : "";
+        },
+        true, rowHeight);
+    listHitGeometry_.x = list.x;
+    listHitGeometry_.y = list.y;
+    listHitGeometry_.width = list.width;
+    listHitGeometry_.height = list.height;
+    listHitGeometry_.rowHeight = rowHeight;
+    listHitGeometry_.itemCount = static_cast<int>(menuItems.size());
+    listHitGeometry_.selectedIndex = selectedIndex;
+    listHitGeometry_.valid = !menuItems.empty() && rowHeight > 0 && list.height >= rowHeight;
   } else {
     drawMenuList(list, rowHeight);
   }

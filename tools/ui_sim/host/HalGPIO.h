@@ -19,6 +19,10 @@ class HalGPIO {
   // hints on both edges; on X4 they share the right edge.
   bool deviceIsX3() const { return true; }
 
+  // The simulator poses as a non-touch (X3) device, so hints keep the four
+  // physical-key capsules.
+  bool hasTouch() const { return false; }
+
   // The battery icon fills solid and shows a bolt while charging; the simulator
   // renders a device on battery.
   bool isUsbConnected() const { return false; }

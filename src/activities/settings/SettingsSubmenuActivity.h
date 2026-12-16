@@ -37,4 +37,5 @@ class SettingsSubmenuActivity final : public MenuListActivity {
   }
 
   void render(RenderLock&&) override;
+  bool onTouchTap(int x, int y) override;
 };

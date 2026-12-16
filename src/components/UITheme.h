@@ -7,6 +7,7 @@
 
 #include "CrossPointSettings.h"
 #include "components/themes/BaseTheme.h"
+#include "util/ListLayout.h"
 
 class UITheme {
   // Static instance
@@ -23,6 +24,11 @@ class UITheme {
   void setTheme(CrossPointSettings::UI_THEME type);
   static int getNumberOfItemsPerPage(const GfxRenderer& renderer, bool hasHeader, bool hasTabBar, bool hasButtonHints,
                                      bool hasSubtitle);
+  // Returns the item index at a point inside a list drawn by a theme's drawList().
+  // rowHeight is the effective height used by that list, including any override. The page
+  // window matches the one every theme uses: whole pages anchored at the selected index.
+  // Returns -1 when the point is outside the list, in an unused row, or beyond itemCount.
+  static int listRowIndexAt(const Rect& rect, int itemCount, int selectedIndex, int rowHeight, int x, int y);
   static std::string makeSeparatorTitle(const std::string& title);
   static std::string makeSeparatorTitle(StrId labelId);
   static bool isSeparatorTitle(const std::string& title);

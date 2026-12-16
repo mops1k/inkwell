@@ -9,10 +9,21 @@
 #include "activities/ActivityResult.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/SliderView.h"
 
 namespace {
 constexpr int kSmallStep = 1;
 constexpr int kLargeStep = 10;
+constexpr int kBarWidth = 360;
+constexpr int kBarHeight = 16;
+constexpr int kBarTopOffset = 140;
+
+Rect sliderBarRect(const GfxRenderer& renderer, const bool overlayPanel) {
+  const Rect contentRect = UITheme::getContentRect(renderer, true, false);
+  const int barX = contentRect.x + (contentRect.width - kBarWidth) / 2;
+  const int barY = (overlayPanel ? renderer.getScreenHeight() / 4 : 0) + kBarTopOffset;
+  return Rect{barX, barY, kBarWidth, kBarHeight};
+}
 }  // namespace
 
 void SliderPickerActivity::onEnter() {
@@ -39,6 +50,27 @@ void SliderPickerActivity::adjustValue(const int delta) {
   if (value < cfg.minValue) value = cfg.minValue;
   if (value > cfg.maxValue) value = cfg.maxValue;
   requestUpdate();
+}
+
+bool SliderPickerActivity::onTouchTap(const int x, const int y) {
+  if (overlayPanel && y < renderer.getScreenHeight() / 4) {
+    ActivityResult result;
+    result.isCancelled = true;
+    setResult(std::move(result));
+    finish();
+    return true;
+  }
+  const Rect bar = sliderBarRect(renderer, overlayPanel);
+  constexpr int kTouchMarginX = 20;
+  constexpr int kTouchMarginY = 24;
+  if (x < bar.x - kTouchMarginX || x >= bar.x + bar.width + kTouchMarginX || y < bar.y - kTouchMarginY ||
+      y >= bar.y + bar.height + kTouchMarginY) {
+    // Outside the slider: leave the tap to the generic Confirm fallback.
+    return false;
+  }
+  value = SliderView::valueAtX(bar.x, bar.width, cfg.minValue, cfg.maxValue, x);
+  requestUpdate();
+  return true;
 }
 
 void SliderPickerActivity::loop() {
@@ -88,10 +120,10 @@ void SliderPickerActivity::render(RenderLock&&) {
   const int panelTop = overlayPanel ? renderer.getScreenHeight() / 4 : 0;
   if (overlayPanel) {
     renderer.syncWriteBufferFromDisplayed();
-    renderer.fillRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 12,
-                             true, true, false, false, Color::White);
-    renderer.drawRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 2, 12,
-                             true, true, false, false, true);
+    renderer.fillRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 12, true,
+                             true, false, false, Color::White);
+    renderer.drawRoundedRect(0, panelTop, renderer.getScreenWidth(), renderer.getScreenHeight() - panelTop, 2, 12, true,
+                             true, false, false, true);
   } else {
     renderer.clearScreen();
   }
@@ -107,31 +139,18 @@ void SliderPickerActivity::render(RenderLock&&) {
   }
   renderer.drawCenteredText(UI_12_FONT_ID, localTop + 90, valueText.c_str(), true, EpdFontFamily::BOLD);
 
-  const Rect contentRect = UITheme::getContentRect(renderer, true, false);
-  constexpr int barWidth = 360;
-  constexpr int barHeight = 16;
-  const int barX = contentRect.x + (contentRect.width - barWidth) / 2;
-  const int barY = localTop + 140;
+  const Rect bar = sliderBarRect(renderer, overlayPanel);
 
-  renderer.drawRect(barX, barY, barWidth, barHeight);
-
-  const int range = cfg.maxValue - cfg.minValue;
-  const int fillWidth = range > 0 ? (barWidth - 4) * (value - cfg.minValue) / range : 0;
-  if (fillWidth > 0) {
-    renderer.fillRect(barX + 2, barY + 2, fillWidth, barHeight - 4);
-  }
-
-  const int knobX = barX + 2 + fillWidth - 2;
-  renderer.fillRect(knobX, barY - 4, 4, barHeight + 8, true);
+  SliderView::draw(renderer, bar.x, bar.y, bar.width, bar.height, cfg.minValue, cfg.maxValue, value);
 
   if (cfg.showButtonStepHints) {
     char hint[64];
     snprintf(hint, sizeof(hint), "%s: %d%%", tr(STR_STEP_HINT_FRONT), kSmallStep);
-    renderer.drawCenteredText(SMALL_FONT_ID, barY + 30, hint, true);
+    renderer.drawCenteredText(SMALL_FONT_ID, bar.y + 30, hint, true);
     snprintf(hint, sizeof(hint), "%s: %d%%", tr(STR_STEP_HINT_SIDE), kLargeStep);
-    renderer.drawCenteredText(SMALL_FONT_ID, barY + 52, hint, true);
+    renderer.drawCenteredText(SMALL_FONT_ID, bar.y + 52, hint, true);
   } else {
-    renderer.drawCenteredText(SMALL_FONT_ID, barY + 30, I18N.get(cfg.hintId), true);
+    renderer.drawCenteredText(SMALL_FONT_ID, bar.y + 30, I18N.get(cfg.hintId), true);
   }
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), "-", "+");

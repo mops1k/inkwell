@@ -7,6 +7,7 @@
 #include <Logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -15,6 +16,7 @@
 #include "RecentBooksStore.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/ButtonHintHitTest.h"
 #include "util/ButtonHintLayout.h"
 #include "util/TabBarLayout.h"
 
@@ -54,6 +56,12 @@ void drawBatteryIcon(const GfxRenderer& renderer, int x, int y, int battWidth, i
   if (charging) {
     BaseTheme::drawBatteryLightningBolt(renderer, x + 4, y + 2);
   }
+}
+
+std::string touchHintCaption(const char* gesture, const char* action) {
+  if (action == nullptr || *action == '\0') return {};
+  if (gesture == nullptr || *gesture == '\0') return action;
+  return std::string(gesture) + ": " + action;
 }
 
 int progressBarPixelHeight(const uint8_t progressBar, const uint8_t thickness, const ThemeMetrics& metrics) {
@@ -168,6 +176,71 @@ void BaseTheme::drawCapsuleButtonHints(GfxRenderer& renderer, const char* btn1, 
   const int bottomY = renderer.getScreenHeight() - bottom;
   const char* labels[] = {btn1, btn2, btn3, btn4};
   constexpr auto style = EpdFontFamily::REGULAR;
+
+  button_hint::Registry::getInstance().clearBottom();
+
+  if (gpio.hasTouch()) {
+    // Touch boards have no front button strip. The four captions handed in by
+    // screens written for physical buttons are really tap/Back-swipe/Home
+    // actions, and Left/Right have no physical or generic touch equivalent, so
+    // render only the gestures the user can actually perform.
+    const std::array<std::string, 3> captions = {
+        touchHintCaption(tr(STR_TOUCH_HINT_SWIPE_BACK), btn1),
+        touchHintCaption(tr(STR_TOUCH_HINT_TAP), btn2),
+        std::string(tr(STR_TOUCH_HINT_HOME)),
+    };
+    const int screenWidth = renderer.getScreenWidth();
+    const int buttonHeight = reservedHeight - bottom;
+    std::array<int, 3> textWidths{};
+    std::array<int, 3> widths{};
+    int pillCount = 0;
+    int naturalTotal = 0;
+    for (size_t i = 0; i < captions.size(); ++i) {
+      if (captions[i].empty()) continue;
+      textWidths[i] = renderer.getTextWidth(fontId, captions[i].c_str(), style);
+      widths[i] = std::max(buttonHeight, textWidths[i] + 2 * button_hint_layout::maxTextPadding);
+      naturalTotal += widths[i];
+      ++pillCount;
+    }
+    const int gapTotal = std::max(0, pillCount - 1) * button_hint_layout::gap;
+    const int available = screenWidth - 2 * button_hint_layout::edge - gapTotal;
+    if (naturalTotal > available && pillCount > 0) {
+      // Keep every pill at capsule height and share whatever width is left
+      // above that in proportion to how much text each one needs; the fitted
+      // caption then scales the text down instead of overlapping pills.
+      const int baseTotal = pillCount * buttonHeight;
+      const int extra = std::max(0, available - baseTotal);
+      const int naturalExtraTotal = std::max(1, naturalTotal - baseTotal);
+      for (size_t i = 0; i < captions.size(); ++i) {
+        if (captions[i].empty()) continue;
+        const int naturalExtra = std::max(0, widths[i] - buttonHeight);
+        widths[i] = buttonHeight + extra * naturalExtra / naturalExtraTotal;
+      }
+    }
+    int rowWidth = gapTotal;
+    for (int width : widths) rowWidth += width;
+    int x = (screenWidth - rowWidth) / 2;
+    static constexpr button_hint::Action kTouchActions[3] = {
+        button_hint::Action::Back,
+        button_hint::Action::Confirm,
+        button_hint::Action::Home,
+    };
+    for (size_t i = 0; i < captions.size(); ++i) {
+      if (captions[i].empty()) continue;
+      const int width = widths[i];
+      const int y = bottomY - buttonHeight;
+      renderer.fillRoundedRect(x, y, width, buttonHeight, buttonHeight / 2, Color::White);
+      renderer.drawRoundedRect(x, y, width, buttonHeight, 1, buttonHeight / 2, true);
+      const int textPadding = std::clamp((width - textWidths[i]) / 2, 0, button_hint_layout::maxTextPadding);
+      renderer.drawFittedCaption(fontId, x + textPadding, y, width - 2 * textPadding, buttonHeight,
+                                 captions[i].c_str());
+      button_hint::Registry::getInstance().addBottom(x, y, width, buttonHeight, kTouchActions[i]);
+      x += width + button_hint_layout::gap;
+    }
+    renderer.setOrientation(orientation);
+    return;
+  }
+
   std::array<int, 4> textWidths{};
   for (int i = 0; i < 4; ++i) {
     if (labels[i] && *labels[i]) textWidths[i] = renderer.getTextWidth(fontId, labels[i], style);
@@ -217,6 +290,8 @@ void BaseTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
   constexpr int buttonHeight = 80;                                       // Height on screen (width when rotated)
   constexpr int buttonMargin = 4;
 
+  button_hint::Registry::getInstance().clearSide();
+
   if (gpio.deviceIsX3()) {
     // X3 layout: Up on left side, Down on right side, positioned higher
     constexpr int x3ButtonY = 155;
@@ -229,6 +304,8 @@ void BaseTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
       const int textX = leftX + (buttonWidth - textHeight) / 2;
       const int textY = x3ButtonY + (buttonHeight + textWidth) / 2;
       renderer.drawTextRotated90CW(SMALL_FONT_ID, textX, textY, topBtn);
+      button_hint::Registry::getInstance().addSide(leftX, x3ButtonY, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Up);
     }
 
     if (bottomBtn != nullptr && bottomBtn[0] != '\0') {
@@ -239,6 +316,8 @@ void BaseTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
       const int textX = rightX + (buttonWidth - textHeight) / 2;
       const int textY = x3ButtonY + (buttonHeight + textWidth) / 2;
       renderer.drawTextRotated90CW(SMALL_FONT_ID, textX, textY, bottomBtn);
+      button_hint::Registry::getInstance().addSide(rightX, x3ButtonY, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Down);
     }
   } else {
     // X4 layout: Both buttons stacked on right side
@@ -250,6 +329,7 @@ void BaseTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
       renderer.drawLine(x, topButtonY, x + buttonWidth - 1, topButtonY);
       renderer.drawLine(x, topButtonY, x, topButtonY + buttonHeight - 1);
       renderer.drawLine(x + buttonWidth - 1, topButtonY, x + buttonWidth - 1, topButtonY + buttonHeight - 1);
+      button_hint::Registry::getInstance().addSide(x, topButtonY, buttonWidth, buttonHeight, button_hint::Action::Up);
     }
 
     if ((topBtn != nullptr && topBtn[0] != '\0') || (bottomBtn != nullptr && bottomBtn[0] != '\0')) {
@@ -261,6 +341,8 @@ void BaseTheme::drawSideButtonHints(const GfxRenderer& renderer, const char* top
       renderer.drawLine(x + buttonWidth - 1, topButtonY + buttonHeight, x + buttonWidth - 1,
                         topButtonY + 2 * buttonHeight - 1);
       renderer.drawLine(x, topButtonY + 2 * buttonHeight - 1, x + buttonWidth - 1, topButtonY + 2 * buttonHeight - 1);
+      button_hint::Registry::getInstance().addSide(x, topButtonY + buttonHeight, buttonWidth, buttonHeight,
+                                                   button_hint::Action::Down);
     }
 
     for (int i = 0; i < 2; i++) {
@@ -478,7 +560,8 @@ void BaseTheme::drawSubHeader(const GfxRenderer& renderer, Rect rect, const char
 }
 
 void BaseTheme::drawTabBar(const GfxRenderer& renderer, const Rect rect, const std::vector<TabInfo>& tabs,
-                           bool selected, bool fullWidth) const {
+                           bool selected, bool fullWidth, std::vector<Rect>* cellRects) const {
+  if (cellRects) cellRects->assign(tabs.size(), Rect{});
   constexpr int underlineHeight = 2;  // Height of selection underline
   constexpr int underlineGap = 4;     // Gap between text and underline
 
@@ -507,6 +590,7 @@ void BaseTheme::drawTabBar(const GfxRenderer& renderer, const Rect rect, const s
       const auto cell = TabBarLayout::cell(widths, static_cast<int>(index), rect.x, rect.width,
                                            BaseMetrics::values.contentSidePadding);
       if (cell.width <= 0) continue;
+      if (cellRects) (*cellRects)[index] = Rect{cell.x, rect.y, cell.width, rect.height};
       horizontalPadding = std::min(horizontalPadding, cell.width / 2);
       const int textSpace = std::max(0, cell.width - 2 * horizontalPadding);
       if (textWidth > textSpace) {

@@ -65,15 +65,26 @@ bool ButtonEventManager::hasDoubleAction(const Button button) const {
 void ButtonEventManager::pushEvent(const Button button, const PressType type) {
   const int next = (eventTail + 1) % EVENT_BUF;
   if (next == eventHead) return;  // buffer full, drop oldest not possible — just drop newest
-  eventBuf[eventTail] = {button, type};
+  eventBuf[eventTail] = {button, type, false};
   eventTail = next;
 }
 
-void ButtonEventManager::pushEventFront(const Button button, const PressType type) {
+void ButtonEventManager::pushEventFront(const Button button, const PressType type, const bool activityOnly) {
   const int prev = (eventHead - 1 + EVENT_BUF) % EVENT_BUF;
   if (prev == eventTail) return;  // buffer full
   eventHead = prev;
-  eventBuf[eventHead] = {button, type};
+  eventBuf[eventHead] = {button, type, activityOnly};
+}
+
+void ButtonEventManager::discardActivityOnlyEvents() {
+  if (eventHead == eventTail) return;
+  int write = eventHead;
+  for (int read = eventHead; read != eventTail; read = (read + 1) % EVENT_BUF) {
+    if (eventBuf[read].activityOnly) continue;
+    if (write != read) eventBuf[write] = eventBuf[read];
+    write = (write + 1) % EVENT_BUF;
+  }
+  eventTail = write;
 }
 
 bool ButtonEventManager::isShortPending(const Button button) const {

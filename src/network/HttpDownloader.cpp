@@ -83,6 +83,9 @@ struct Sink {
   size_t downloaded = 0;
   uint32_t timeoutMs = HTTP_TIMEOUT_MS;
   HttpDownloader::VerifiedFetchStatus* verifiedStatus = nullptr;
+  // Resume offset: non-zero asks for "Range: bytes=<rangeStart>-". When the
+  // server answers 200 instead of 206 the prefix is dropped before write().
+  size_t rangeStart = 0;
 };
 
 bool isRedirect(int status) {
@@ -123,11 +126,30 @@ HttpDownloader::DownloadError runGetSecure(const std::string& url, const std::st
   }
 
   bool openLogged = false;
+  bool skipDecided = false;
+  size_t skipRemaining = 0;
   auto bodySink = [&](const uint8_t* data, size_t len) -> bool {
     if (!openLogged) {
       openLogged = true;
       LOG_DBG("HTTP", "Phase open_ok @%lums heap=%u largest=%u", millis() - startMs, esp_get_free_heap_size(),
               heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+    }
+    if (!skipDecided) {
+      skipDecided = true;
+      // 206 means the server honoured the Range header: the body already starts at
+      // rangeStart. 200 means it ignored it: drop the prefix that is already on
+      // flash so the caller still continues exactly where it stopped.
+      if (sink.rangeStart > 0 && http.lastStatus() != 206) {
+        skipRemaining = sink.rangeStart;
+        LOG_INF("HTTP", "Server ignored Range; discarding %zu B", sink.rangeStart);
+      }
+    }
+    if (skipRemaining > 0) {
+      const size_t drop = skipRemaining < len ? skipRemaining : len;
+      skipRemaining -= drop;
+      data += drop;
+      len -= drop;
+      if (len == 0) return true;
     }
     if (!sink.write(data, len)) return false;  // abort
     sink.downloaded += len;
@@ -141,6 +163,9 @@ HttpDownloader::DownloadError runGetSecure(const std::string& url, const std::st
     return true;
   };
 
+  if (sink.rangeStart > 0) {
+    http.addHeader("Range", "bytes=" + std::to_string(sink.rangeStart) + "-");
+  }
   const int rc = http.get(url, bodySink, progress);
   if (sink.verifiedStatus) {
     *sink.verifiedStatus = {rc, http.lastStatus(),
@@ -159,7 +184,8 @@ HttpDownloader::DownloadError runGetSecure(const std::string& url, const std::st
     LOG_ERR("HTTP", "SecureNet GET failed: rc=%d url=%s", rc, url.c_str());
     return HttpDownloader::HTTP_ERROR;
   }
-  if (rc != 200) {
+  // 206 is the expected answer to a resume request; everything else must be 200.
+  if (rc != 200 && !(rc == 206 && sink.rangeStart > 0)) {
     LOG_ERR("HTTP", "SecureNet unexpected status: %d", rc);
     return HttpDownloader::HTTP_ERROR;
   }
@@ -273,13 +299,14 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
 
 bool HttpDownloader::fetchUrlVerified(const std::string& url, const DataCallback& onData, bool treatAbortAsSuccess,
                                       const std::string& username, const std::string& password,
-                                      VerifiedFetchStatus* status) {
-  LOG_DBG("HTTP", "Fetching (stream, verify-only): %s", url.c_str());
+                                      VerifiedFetchStatus* status, size_t rangeStart) {
+  LOG_DBG("HTTP", "Fetching (stream, verify-only%s): %s", rangeStart > 0 ? ", resume" : "", url.c_str());
   if (!onData) {
     return false;
   }
   Sink sink;
   sink.verifiedStatus = status;
+  sink.rangeStart = rangeStart;
   sink.write = [&onData](const uint8_t* data, size_t len) { return onData(data, len); };
   // allowInsecureFallback=false: fail closed on cert-verify failure (OTA).
   const DownloadError result = runGetDispatch(url, username, password, sink, /*allowInsecureFallback=*/false);

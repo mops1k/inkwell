@@ -17,6 +17,7 @@
 #include "activities/SliderPickerActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/ListLayout.h"
 #include "util/SettingsDisplayLayout.h"
 
 namespace {
@@ -45,6 +46,26 @@ const StrId SettingsActivity::categoryNames[categoryCount] = {StrId::STR_CAT_DIS
 
 bool SettingsActivity::isListItemSelectable(int settingIdx) const {
   return settingIdx >= 0 && settingIdx < settingsCount && !(*currentSettings)[settingIdx].isSeparator;
+}
+
+void SettingsActivity::enterCategory(const int categoryIndex) {
+  if (categoryIndex < 0 || categoryIndex >= categoryCount) return;
+  selectedCategoryIndex = categoryIndex;
+  switch (categoryIndex) {
+    case 0:
+      currentSettings = &displaySettings;
+      break;
+    case 1:
+      currentSettings = &readerSettings;
+      break;
+    case 2:
+      currentSettings = &controlsSettings;
+      break;
+    case 3:
+      currentSettings = &systemSettings;
+      break;
+  }
+  settingsCount = static_cast<int>(currentSettings->size());
 }
 
 void SettingsActivity::onEnter() {
@@ -81,6 +102,12 @@ void SettingsActivity::onEnter() {
   bool insertedFontDownload = false;
   bool sawIncludeBetaUpdates = false;
   SettingInfo includeBetaUpdatesSetting{};
+  // Touch settings live in the Controls list but belong after the button-action
+  // overview/backup entries, which this activity appends itself. Defer them until
+  // those are in place so the section order stays Physical buttons → Button actions
+  // → Touch controls.
+  std::vector<SettingInfo> deferredTouchSettings;
+  deferredTouchSettings.reserve(2);
 
   auto insertFontDownloadBelowFontSection = [&]() {
     auto fontDownload = SettingInfo::Action(StrId::STR_FONT_MANAGER, SettingAction::DownloadFonts);
@@ -113,6 +140,10 @@ void SettingsActivity::onEnter() {
     if (setting.nameId == StrId::STR_INCLUDE_BETA_UPDATES) {
       includeBetaUpdatesSetting = std::move(setting);
       sawIncludeBetaUpdates = true;
+      return;
+    }
+    if (setting.category == StrId::STR_CAT_CONTROLS && setting.subcategory == StrId::STR_MENU_TOUCH_CONTROLS) {
+      deferredTouchSettings.push_back(std::move(setting));
       return;
     }
     const bool isReaderFontEntry =
@@ -157,6 +188,10 @@ void SettingsActivity::onEnter() {
   addToMoved(controlsSettings, lastControlsSub,
              std::move(SettingInfo::Action(StrId::STR_BUTTON_SETTINGS_BACKUP, SettingAction::ButtonSettingsBackup)
                            .withSubcategory(StrId::STR_MENU_BTN_ACTIONS)));
+
+  for (auto& setting : deferredTouchSettings) {
+    addToMoved(controlsSettings, lastControlsSub, std::move(setting));
+  }
 
   addToMoved(readerSettings, lastReaderSub,
              SettingInfo::Action(StrId::STR_CUSTOMISE_STATUS_BAR, SettingAction::CustomiseStatusBar));
@@ -287,22 +322,95 @@ void SettingsActivity::loop() {
 
   if (hasChangedCategory) {
     selectedSettingIndex = (selectedSettingIndex == 0) ? 0 : 1;
-    switch (selectedCategoryIndex) {
-      case 0:
-        currentSettings = &displaySettings;
-        break;
-      case 1:
-        currentSettings = &readerSettings;
-        break;
-      case 2:
-        currentSettings = &controlsSettings;
-        break;
-      case 3:
-        currentSettings = &systemSettings;
-        break;
-    }
-    settingsCount = static_cast<int>(currentSettings->size());
+    enterCategory(selectedCategoryIndex);
   }
+}
+
+bool SettingsActivity::onTouchTap(const int x, const int y) {
+  for (int i = 0; i < static_cast<int>(tabHitCells_.size()); ++i) {
+    const auto& cell = tabHitCells_[i];
+    if (cell.width <= 0 || x < cell.x || x >= cell.x + cell.width || y < cell.y || y >= cell.y + cell.height) continue;
+    enterCategory(i);
+    selectedSettingIndex = 0;
+    requestUpdate();
+    return true;
+  }
+
+  if (listGeometryValid) {
+    const Rect listRect{listHitGeometry_.x, listHitGeometry_.y, listHitGeometry_.width, listHitGeometry_.height};
+    const int index = UITheme::listRowIndexAt(listRect, listHitGeometry_.itemCount, listHitGeometry_.selectedIndex,
+                                              listHitGeometry_.rowHeight, x, y);
+    if (index >= 0 && isListItemSelectable(index)) {
+      selectedSettingIndex = index + 1;
+      const auto& setting = (*currentSettings)[index];
+      // A touch tap on a setting with choices opens the chooser directly;
+      // cycling a value blindly is only useful for physical buttons.
+      if ((setting.type == SettingType::ENUM || setting.usesSelectorActivity) && openSettingSelector(setting)) {
+        requestUpdate();
+        return true;
+      }
+      toggleCurrentSetting();
+      requestUpdate();
+    }
+    return true;
+  }
+
+  return false;
+}
+
+bool SettingsActivity::openSettingSelector(const SettingInfo& setting) {
+  auto selector = createSelectorActivity(setting, renderer, mappedInput);
+  if (!selector) return false;
+  startActivityForResult(std::move(selector), [this](const ActivityResult&) {
+    CrossPointSettings::normalizeDependentSettings(SETTINGS);
+    SETTINGS.saveToFile();
+    needsHalfRefresh = true;
+    requestUpdate();
+  });
+  return true;
+}
+
+bool SettingsActivity::onTouchSwipe(const int xStart, const int yStart, const int xEnd, const int yEnd) {
+  if (!listGeometryValid || settingsCount <= 0) return false;
+  const int dx = xEnd - xStart;
+  const int dy = yEnd - yStart;
+  const int adx = dx < 0 ? -dx : dx;
+  const int ady = dy < 0 ? -dy : dy;
+  if (ady <= adx) {
+    if (dx == 0) return false;
+    // Horizontal swipes move between the Display/Reader/Controls/System tabs.
+    const int next = dx < 0 ? (selectedCategoryIndex + 1) % categoryCount
+                            : (selectedCategoryIndex + categoryCount - 1) % categoryCount;
+    selectedCategoryIndex = next;
+    selectedSettingIndex = 0;
+    enterCategory(next);
+    requestUpdate();
+    return true;
+  }
+  if (dy == 0) return false;
+  if (xStart < listHitGeometry_.x || xStart >= listHitGeometry_.x + listHitGeometry_.width ||
+      yStart < listHitGeometry_.y || yStart >= listHitGeometry_.y + listHitGeometry_.height) {
+    return false;
+  }
+
+  const int pageItems = listHitGeometry_.height / listHitGeometry_.rowHeight;
+  if (pageItems <= 0) return false;
+  const int currentItem = selectedSettingIndex > 0 ? selectedSettingIndex - 1 : -1;
+  const int pageStart = ListLayout::pageStartForDirection(currentItem, settingsCount, pageItems, dy < 0 ? 1 : -1);
+  if (pageStart < 0) return true;  // already at the first/last page
+
+  // Land on the first selectable row of the target page so separators never
+  // leave the page without a highlighted selection.
+  int target = pageStart;
+  for (int i = pageStart; i < settingsCount && i < pageStart + pageItems; ++i) {
+    if (isListItemSelectable(i)) {
+      target = i;
+      break;
+    }
+  }
+  selectedSettingIndex = target + 1;
+  requestUpdate();
+  return true;
 }
 
 void SettingsActivity::toggleCurrentSetting() {
@@ -315,14 +423,7 @@ void SettingsActivity::toggleCurrentSetting() {
   if (setting.isSeparator) return;
 
   if (setting.usesSelectorActivity) {
-    auto selector = createSelectorActivity(setting, renderer, mappedInput);
-    if (selector) {
-      startActivityForResult(std::move(selector), [this](const ActivityResult&) {
-        CrossPointSettings::normalizeDependentSettings(SETTINGS);
-        SETTINGS.saveToFile();
-        needsHalfRefresh = true;
-      });
-    }
+    (void)openSettingSelector(setting);
     return;
   }
 
@@ -417,10 +518,21 @@ void SettingsActivity::render(RenderLock&&) {
   for (int i = 0; i < categoryCount; i++) {
     tabs.push_back({I18N.get(categoryNames[i]), selectedCategoryIndex == i});
   }
+  std::vector<Rect> tabCells;
   GUI.drawTabBar(renderer,
                  Rect{contentRect.x, contentRect.y + metrics.topPadding + metrics.headerHeight, contentRect.width,
                       metrics.tabBarHeight},
-                 tabs, selectedSettingIndex == 0, true);
+                 tabs, selectedSettingIndex == 0, true, &tabCells);
+  tabHitCells_.clear();
+  tabHitCells_.reserve(tabCells.size());
+  for (const auto& cell : tabCells) {
+    TabHitCell hit;
+    hit.x = cell.x;
+    hit.y = cell.y;
+    hit.width = cell.width;
+    hit.height = cell.height;
+    tabHitCells_.push_back(hit);
+  }
 
   const int gap = SettingsDisplayLayout::sectionGap(metrics.verticalSpacing);
   const int listHeight = SettingsDisplayLayout::listHeight(contentRect.height, metrics.topPadding, metrics.headerHeight,
@@ -430,10 +542,19 @@ void SettingsActivity::render(RenderLock&&) {
       SettingsDisplayLayout::rowHeight(listHeight, settingsCount, metrics.listRowHeight,
                                        renderer.getLineHeight(UI_10_FONT_ID), BaseTheme::toggleSwitchHeight);
   const auto& settings = *currentSettings;
+  const Rect listRect{contentRect.x, contentTop, contentRect.width, listHeight};
   GUI.drawList(
-      renderer, Rect{contentRect.x, contentTop, contentRect.width, listHeight}, settingsCount, selectedSettingIndex - 1,
+      renderer, listRect, settingsCount, selectedSettingIndex - 1,
       [&settings](int index) { return settings[index].getTitle(); }, nullptr, nullptr,
       [&settings](int i) { return settings[i].getDisplayValue(); }, true, rowHeight);
+  listHitGeometry_.x = listRect.x;
+  listHitGeometry_.y = listRect.y;
+  listHitGeometry_.width = listRect.width;
+  listHitGeometry_.height = listRect.height;
+  listHitGeometry_.rowHeight = rowHeight;
+  listHitGeometry_.itemCount = settingsCount;
+  listHitGeometry_.selectedIndex = selectedSettingIndex - 1;
+  listGeometryValid = settingsCount > 0 && rowHeight > 0 && listHeight >= rowHeight;
 
   // Draw help text
   const int nextCategory = (selectedCategoryIndex + 1) % categoryCount;

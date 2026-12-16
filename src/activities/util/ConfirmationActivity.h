@@ -21,6 +21,8 @@ class ConfirmationActivity : public Activity {
   int lineHeight = 0;
   bool inputArmed = false;
 
+  void finishWithResult(bool cancelled);
+
  public:
   ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& heading,
                        const std::string& body);
@@ -28,4 +30,5 @@ class ConfirmationActivity : public Activity {
   void onEnter() override;
   void loop() override;
   void render(RenderLock&& lock) override;
+  bool onTouchTap(int x, int y) override;
 };

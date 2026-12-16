@@ -51,9 +51,13 @@ void normalizeDigest(const char* raw, char out[65]) {
 
 }  // namespace
 
-ReleaseJsonParser::ReleaseJsonParser()
+ReleaseJsonParser::ReleaseJsonParser(const char* targetAsset)
     : parser(JsonCallbacks{this, sOnKey, sOnString, sOnNumber, sOnBool, sOnNull, sOnObjectStart, sOnObjectEnd,
                            sOnArrayStart, sOnArrayEnd}) {
+  requestedAssetName[0] = '\0';
+  if (targetAsset != nullptr) {
+    safeCopy(requestedAssetName, sizeof(requestedAssetName), targetAsset, strlen(targetAsset));
+  }
   reset();
 }
 
@@ -111,18 +115,23 @@ void ReleaseJsonParser::commitAsset() {
     manifestFound = true;
   }
 
+  const bool targetRequested = requestedAssetName[0] != '\0';
+  const bool targetMatches = targetRequested && strcmp(currentAssetName, requestedAssetName) == 0 &&
+                             hasSuffix(currentAssetName, binAssetSuffix);
   const bool inkwellAsset = isInkwellAsset(currentAssetName);
   const bool legacyAsset = strcmp(currentAssetName, "firmware.bin") == 0;
-  // Prefer the Inkwell asset: a release that mirrors upstream's firmware.bin
-  // must not shadow our image regardless of the order GitHub lists assets in.
-  if (inkwellAsset || (legacyAsset && !firmwarePreferred)) {
+  // With a manifest-selected target, accept exactly that .bin asset (including
+  // firmware-x3/x4/x4pro aliases); the manifest is authoritative. Without a
+  // target, prefer the Inkwell asset so a mirrored upstream firmware.bin cannot
+  // shadow our image regardless of the order GitHub lists assets in.
+  if (targetRequested ? targetMatches : (inkwellAsset || (legacyAsset && !firmwarePreferred))) {
     const size_t urlLen = strlen(currentAssetUrl);
     const size_t copyLen = urlLen < sizeof(firmwareUrl) - 1 ? urlLen : sizeof(firmwareUrl) - 1;
     memcpy(firmwareUrl, currentAssetUrl, copyLen);
     firmwareUrl[copyLen] = '\0';
     firmwareSize = currentAssetSize;
     firmwareFound = true;
-    firmwarePreferred = inkwellAsset;
+    firmwarePreferred = targetRequested ? true : inkwellAsset;
     normalizeDigest(currentAssetDigest, firmwareDigest);
     digestFound = firmwareDigest[0] != '\0';
   }

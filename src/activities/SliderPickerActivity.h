@@ -41,6 +41,7 @@ class SliderPickerActivity : public Activity {
   void onExit() override;
   void loop() override;
   void render(RenderLock&&) override;
+  bool onTouchTap(int x, int y) override;
 
  private:
   int value;

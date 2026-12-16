@@ -150,8 +150,41 @@ constexpr char inkwellReleaseBadDigest[] = R"({
   ]
 })";
 
-std::unique_ptr<ReleaseJsonParser> parse(const std::string& json, size_t chunkSize = 0) {
-  auto parser = std::make_unique<ReleaseJsonParser>();
+// A release that carries both MCU images. The shared C3 image and the X4 Pro S3
+// image are both `inkwell-*.bin`, so only a target file name from the manifest
+// can pick the right one.
+constexpr char multiBoardRelease[] = R"({
+  "tag_name": "1.2.0",
+  "assets": [
+    {
+      "name": "inkwell-1.2.0.bin",
+      "browser_download_url": "https://example.invalid/inkwell-1.2.0.bin",
+      "size": 22,
+      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "name": "inkwell-1.2.0-x4pro.bin",
+      "browser_download_url": "https://example.invalid/inkwell-1.2.0-x4pro.bin",
+      "size": 33,
+      "digest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    }
+  ]
+})";
+
+constexpr char x4ProAliasRelease[] = R"({
+  "tag_name": "1.2.0",
+  "assets": [
+    {
+      "name": "firmware-x4pro.bin",
+      "browser_download_url": "https://example.invalid/firmware-x4pro.bin",
+      "size": 44
+    }
+  ]
+})";
+
+std::unique_ptr<ReleaseJsonParser> parse(const std::string& json, size_t chunkSize = 0,
+                                         const char* targetAsset = nullptr) {
+  auto parser = std::make_unique<ReleaseJsonParser>(targetAsset);
   if (chunkSize == 0) {
     parser->feed(json.data(), json.size());
     return parser;
@@ -266,4 +299,49 @@ TEST(ReleaseJsonParser, ResetClearsPreviousRelease) {
   parser->feed(legacyRelease, sizeof(legacyRelease) - 1);
   ASSERT_TRUE(parser->foundFirmware());
   EXPECT_STREQ(parser->getFirmwareUrl(), "https://example.invalid/firmware.bin");
+}
+
+TEST(ReleaseJsonParser, TargetSelectsSharedImageAsset) {
+  const auto parser = parse(multiBoardRelease, 0, "inkwell-1.2.0.bin");
+
+  ASSERT_TRUE(parser->foundFirmware());
+  EXPECT_STREQ(parser->getFirmwareUrl(), "https://example.invalid/inkwell-1.2.0.bin");
+  EXPECT_EQ(parser->getFirmwareSize(), 22u);
+  ASSERT_TRUE(parser->foundDigest());
+  EXPECT_STREQ(parser->getFirmwareDigest(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+}
+
+TEST(ReleaseJsonParser, TargetSelectsX4ProInkwellAsset) {
+  const auto parser = parse(multiBoardRelease, 0, "inkwell-1.2.0-x4pro.bin");
+
+  ASSERT_TRUE(parser->foundFirmware());
+  EXPECT_STREQ(parser->getFirmwareUrl(), "https://example.invalid/inkwell-1.2.0-x4pro.bin");
+  EXPECT_EQ(parser->getFirmwareSize(), 33u);
+  ASSERT_TRUE(parser->foundDigest());
+  EXPECT_STREQ(parser->getFirmwareDigest(), "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+}
+
+TEST(ReleaseJsonParser, TargetCanSelectAliasAsset) {
+  const auto parser = parse(x4ProAliasRelease, 0, "firmware-x4pro.bin");
+
+  ASSERT_TRUE(parser->foundFirmware());
+  EXPECT_STREQ(parser->getFirmwareUrl(), "https://example.invalid/firmware-x4pro.bin");
+  EXPECT_EQ(parser->getFirmwareSize(), 44u);
+}
+
+TEST(ReleaseJsonParser, MissingTargetLeavesNoFirmware) {
+  const auto parser = parse(multiBoardRelease, 0, "firmware-x4pro.bin");
+
+  EXPECT_FALSE(parser->foundFirmware());
+}
+
+TEST(ReleaseJsonParser, TargetSurvivesResetBetweenAttempts) {
+  auto parser = parse(multiBoardRelease, 0, "inkwell-1.2.0-x4pro.bin");
+  ASSERT_TRUE(parser->foundFirmware());
+
+  parser->reset();
+  parser->feed(multiBoardRelease, sizeof(multiBoardRelease) - 1);
+
+  ASSERT_TRUE(parser->foundFirmware());
+  EXPECT_STREQ(parser->getFirmwareUrl(), "https://example.invalid/inkwell-1.2.0-x4pro.bin");
 }

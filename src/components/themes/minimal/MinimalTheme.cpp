@@ -417,7 +417,8 @@ void MinimalTheme::drawList(const GfxRenderer& renderer, Rect rect, int itemCoun
 }
 
 void MinimalTheme::drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs, bool selected,
-                              bool fullWidth) const {
+                              bool fullWidth, std::vector<Rect>* cellRects) const {
+  if (cellRects) cellRects->assign(tabs.size(), Rect{});
   int currentX = rect.x + LyraMetrics::values.contentSidePadding;
   std::vector<int> widths;
   if (fullWidth) {
@@ -438,6 +439,7 @@ void MinimalTheme::drawTabBar(const GfxRenderer& renderer, Rect rect, const std:
       const auto cell = TabBarLayout::cell(widths, static_cast<int>(index), rect.x, rect.width,
                                            LyraMetrics::values.contentSidePadding);
       if (cell.width <= 0) continue;
+      if (cellRects) (*cellRects)[index] = Rect{cell.x, rect.y, cell.width, rect.height};
       horizontalPadding = std::min(horizontalPadding, cell.width / 2);
       const int textSpace = std::max(0, cell.width - 2 * horizontalPadding);
       if (textWidth > textSpace) {

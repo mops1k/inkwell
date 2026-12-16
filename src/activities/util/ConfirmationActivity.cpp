@@ -57,6 +57,13 @@ void ConfirmationActivity::render(RenderLock&& lock) {
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }
 
+void ConfirmationActivity::finishWithResult(const bool cancelled) {
+  ActivityResult res;
+  res.isCancelled = cancelled;
+  setResult(std::move(res));
+  finish();
+}
+
 void ConfirmationActivity::loop() {
   if (!inputArmed) {
     const bool anyFrontPressed = mappedInput.isPressed(MappedInputManager::Button::Back) ||
@@ -72,18 +79,24 @@ void ConfirmationActivity::loop() {
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    ActivityResult res;
-    res.isCancelled = false;
-    setResult(std::move(res));
-    finish();
+    finishWithResult(false);
     return;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    ActivityResult res;
-    res.isCancelled = true;
-    setResult(std::move(res));
-    finish();
+  // Back is the global touch gesture for "go back"; in a confirmation dialog it
+  // cancels, matching the Left/Cancel hint on button devices.
+  if (mappedInput.wasReleased(MappedInputManager::Button::Left) ||
+      mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    finishWithResult(true);
     return;
   }
+}
+
+bool ConfirmationActivity::onTouchTap(const int x, const int y) {
+  (void)x;
+  (void)y;
+  // Fallback tap means Confirm. Respect the same arming window as the physical
+  // buttons so the press that opened this dialog cannot immediately confirm it.
+  if (inputArmed) finishWithResult(false);
+  return true;
 }

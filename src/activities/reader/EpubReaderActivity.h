@@ -807,6 +807,8 @@ class EpubReaderActivity final : public Activity {
   // DISP log now says so out loud.
   void startActivityForResult(std::unique_ptr<Activity>&& activity, ActivityResultHandler resultHandler) override;
   bool isReaderActivity() const override { return true; }
+  bool hasReaderTouchZones() const override { return true; }
+  bool onTouchTap(int x, int y) override;
   bool preventAutoSleep() override { return section && section->hasActiveBuild(); }
   // Hold full speed while a section build is in flight. A build only ever runs during reader
   // idle, so main.cpp's inactivity governor has passed IDLE_POWER_SAVING_MS and drops the CPU

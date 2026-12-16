@@ -1,0 +1,849 @@
+--- hw/i2c/esp32_i2c.c
++++ hw/i2c/esp32_i2c.c
+@@ -4,10 +4,28 @@
+ #include "qemu/error-report.h"
+ #include "hw/i2c/esp32_i2c.h"
+ #include "hw/irq.h"
++#include "hw/qdev-properties.h"
+ 
+ static void esp32_i2c_do_transaction(Esp32I2CState * s);
+ static void esp32_i2c_update_irq(Esp32I2CState * s);
+ 
++/* Debug: register-level trace, enabled with ESP32_I2C_TRACE=1. */
++static int esp32_i2c_trace_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        const char *e = getenv("ESP32_I2C_TRACE");
++        cached = (e && *e && *e != '0');
++    }
++    return cached;
++}
++
++#define I2C_TRACE(...) do { \
++    if (esp32_i2c_trace_enabled()) { \
++        fprintf(stderr, "esp32_i2c: " __VA_ARGS__); \
++    } \
++} while (0)
++
+ static void esp32_i2c_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32I2CState * s = Esp32_I2C(obj);
+@@ -52,6 +70,7 @@ static uint64_t esp32_i2c_read(void * opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32I2CState * s = Esp32_I2C(opaque);
+ 
++    I2C_TRACE("read  +0x%02x\n", (unsigned)addr);
+     switch(addr) {
+     case A_I2C_CTR:
+         return s->ctr_reg;
+@@ -100,8 +119,12 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
+ {
+     Esp32I2CState * s = Esp32_I2C(opaque);
+ 
++    I2C_TRACE("write +0x%02x = 0x%08" PRIx64 "\n", (unsigned)addr, value);
+     switch(addr) {
+     case A_I2C_CTR:
++        I2C_TRACE("  CTR ms_mode=%d trans_start=%d val=0x%08" PRIx64 "\n",
++                  (int)FIELD_EX32(value, I2C_CTR, MS_MODE),
++                  (int)FIELD_EX32(value, I2C_CTR, TRANS_START), value);
+         if (FIELD_EX32(value, I2C_CTR, MS_MODE) != 1) {
+             error_report("esp32_i2c: slave mode not implemented");
+         }
+@@ -175,11 +198,26 @@ static void esp32_i2c_write(void * opaque, hwaddr addr, uint64_t value, unsigned
+ static void esp32_i2c_do_transaction(Esp32I2CState * s)
+ {
+     bool stop_or_end = false;
++    I2C_TRACE("do_transaction: cmds %08x %08x %08x %08x tx_cnt=%u rx_cnt=%u\n",
++              s->cmd_reg[0], s->cmd_reg[1], s->cmd_reg[2], s->cmd_reg[3],
++              fifo8_num_used(&s->tx_fifo), fifo8_num_used(&s->rx_fifo));
+     for (int i_cmd = 0; i_cmd < ESP32_I2C_CMD_COUNT && !stop_or_end; ++i_cmd) {
+         uint32_t cmd = s->cmd_reg[i_cmd];
+         char opcode = FIELD_EX32(cmd, I2C_CMD, OPCODE);
++        I2C_TRACE("  cmd[%d] opcode=%d bytes=%d\n", i_cmd, opcode,
++                  (int)FIELD_EX32(cmd, I2C_CMD, BYTE_NUM));
++
++        /* The i2c v2 (ESP32-C3) command map swaps READ and STOP. */
++        if (s->riscv_cmd_encoding) {
++            if (opcode == I2C_OPCODE_READ_C3) {
++                opcode = I2C_OPCODE_READ;
++            } else if (opcode == I2C_OPCODE_STOP_C3) {
++                opcode = I2C_OPCODE_STOP;
++            }
++        }
+         switch (opcode) {
+             case I2C_OPCODE_RSTART:
++            case I2C_OPCODE_RSTART_C3:
+                 i2c_end_transfer(s->bus);
+                 s->trans_ongoing = false;
+                 break;
+@@ -261,10 +299,20 @@ static void esp32_i2c_init(Object * obj)
+     fifo8_create(&s->rx_fifo, ESP32_I2C_FIFO_LENGTH);
+ }
+ 
++static Property esp32_i2c_properties[] = {
++    /* Select the i2c v2 command encoding used by the RISC-V parts (ESP32-C3):
++     * READ=3 and STOP=2 instead of the Xtensa map READ=2, STOP=3. */
++    DEFINE_PROP_BOOL("riscv-cmd-encoding", Esp32I2CState, riscv_cmd_encoding, false),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
+ static void esp32_i2c_class_init(ObjectClass * klass, void * data)
+ {
++    DeviceClass *dc = DEVICE_CLASS(klass);
+     ResettableClass *rc = RESETTABLE_CLASS(klass);
++
+     rc->phases.hold = esp32_i2c_reset_hold;
++    device_class_set_props(dc, esp32_i2c_properties);
+ }
+ 
+ static const TypeInfo esp32_i2c_type_info = {
+new file mode 100644
+--- /dev/null
++++ hw/i2c/gt911.c
+@@ -0,0 +1,323 @@
++/*
++ * Goodix GT911 I2C touch controller model for the Xteink X4 Pro.
++ *
++ * Copyright (c) 2026 xteink-shelf fork
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/i2c/gt911.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++
++static void gt911_cancel_tap(Gt911State *s)
++{
++    if (s->tap_timer) {
++        timer_del(s->tap_timer);
++    }
++    s->tap_kind = 0;
++}
++
++static void gt911_tap_expired(void *opaque)
++{
++    Gt911State *s = GT911(opaque);
++
++    if (s->tap_kind == 1) {
++        s->touch_down = false;
++    } else if (s->tap_kind == 2) {
++        s->home_down = false;
++    }
++    s->tap_kind = 0;
++}
++
++static void gt911_schedule_release(Gt911State *s, int kind, uint32_t ms)
++{
++    s->tap_kind = kind;
++    timer_mod(s->tap_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ms);
++}
++
++static bool gt911_parse_u32(const char *text, uint32_t *out)
++{
++    char *end = NULL;
++    unsigned long value;
++
++    if (!text || !*text) {
++        return false;
++    }
++    value = strtoul(text, &end, 10);
++    if (end == text || *end != '\0' || value > 0xffff) {
++        return false;
++    }
++    *out = (uint32_t)value;
++    return true;
++}
++
++static void gt911_handle_command(Gt911State *s, char *line)
++{
++    gchar **tokens = g_strsplit_set(line, " \t\r\n", -1);
++    guint n = g_strv_length(tokens);
++    const char *cmd = tokens[0];
++    uint32_t x = 0, y = 0, ms = 120;
++    bool have_xy;
++
++    if (!cmd || !*cmd) {
++        g_strfreev(tokens);
++        return;
++    }
++
++    have_xy = gt911_parse_u32(tokens[1], &x) &&
++              gt911_parse_u32(tokens[2], &y);
++
++    gt911_cancel_tap(s);
++
++    if (g_str_equal(cmd, "down") || g_str_equal(cmd, "d")) {
++        if (have_xy) {
++            s->raw_x = x;
++            s->raw_y = y;
++            s->touch_down = true;
++        }
++    } else if (g_str_equal(cmd, "move") || g_str_equal(cmd, "m")) {
++        if (have_xy) {
++            s->raw_x = x;
++            s->raw_y = y;
++            s->touch_down = true;
++        }
++    } else if (g_str_equal(cmd, "up") || g_str_equal(cmd, "u")) {
++        s->touch_down = false;
++    } else if (g_str_equal(cmd, "tap") || g_str_equal(cmd, "t")) {
++        if (n > 3 && gt911_parse_u32(tokens[3], &ms)) {
++            /* ms parsed */
++        }
++        if (have_xy) {
++            s->raw_x = x;
++            s->raw_y = y;
++            s->touch_down = true;
++            gt911_schedule_release(s, 1, ms);
++        }
++    } else if (g_str_equal(cmd, "home-up") || g_str_equal(cmd, "homeup")) {
++        s->home_down = false;
++    } else if (g_str_equal(cmd, "home") || g_str_equal(cmd, "h")) {
++        s->home_down = true;
++    } else if (g_str_equal(cmd, "home-tap")) {
++        if (n > 1 && gt911_parse_u32(tokens[1], &ms)) {
++            /* ms parsed */
++        }
++        s->home_down = true;
++        gt911_schedule_release(s, 2, ms);
++    }
++
++    if (s->trace) {
++        info_report("[GT911] cmd '%s' touch=%d (%u,%u) home=%d",
++                    cmd, s->touch_down, s->raw_x, s->raw_y, s->home_down);
++    }
++
++    g_strfreev(tokens);
++}
++
++static int gt911_can_read(void *opaque)
++{
++    return 1;
++}
++
++static void gt911_receive(void *opaque, const uint8_t *buf, int size)
++{
++    Gt911State *s = GT911(opaque);
++
++    for (int i = 0; i < size; i++) {
++        uint8_t ch = buf[i];
++
++        if (ch == '\n') {
++            s->line[s->line_len] = '\0';
++            gt911_handle_command(s, s->line);
++            s->line_len = 0;
++        } else if (ch != '\r') {
++            if (s->line_len + 1 < sizeof(s->line)) {
++                s->line[s->line_len++] = ch;
++            }
++        }
++    }
++    qemu_chr_fe_accept_input(&s->chr);
++}
++
++static int gt911_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Gt911State *s = GT911(i2c);
++
++    switch (event) {
++    case I2C_START_SEND:
++        s->write_count = 0;
++        s->ptr_hi = 0;
++        break;
++    case I2C_START_RECV:
++        /* Keep the register pointer written by the preceding send phase. */
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++/* Host -> controller. */
++static int gt911_send(I2CSlave *i2c, uint8_t data)
++{
++    Gt911State *s = GT911(i2c);
++
++    s->writes++;
++    if (s->write_count == 0) {
++        s->ptr_hi = data;
++    } else if (s->write_count == 1) {
++        s->ptr = ((uint16_t)s->ptr_hi << 8) | data;
++    } else {
++        if (s->ptr == GT911_STATUS_REG) {
++            /* Writing 0 clears the buffer-ready bit on the real controller.
++             * This model reports fresh frames continuously; the write still
++             * advances the pointer so a burst behaves like the hardware. */
++        }
++        s->ptr++;
++    }
++    s->write_count++;
++
++    if (s->trace && s->writes < 200) {
++        info_report("[GT911] W byte=0x%02x ptr=0x%04x count=%u",
++                    data, s->ptr, s->write_count);
++    }
++    return 0;
++}
++
++static uint8_t gt911_status(Gt911State *s)
++{
++    uint8_t status = 0x80;
++
++    if (s->touch_down) {
++        status |= 0x01;
++    }
++    if (s->home_down) {
++        status |= 0x10;
++    }
++    return status;
++}
++
++static uint8_t gt911_point_byte(Gt911State *s, uint16_t reg)
++{
++    uint32_t offset = reg - GT911_POINT_REG;
++
++    switch (offset) {
++    case 0:
++        return s->raw_x & 0xff;
++    case 1:
++        return (s->raw_x >> 8) & 0xff;
++    case 2:
++        return s->raw_y & 0xff;
++    case 3:
++        return (s->raw_y >> 8) & 0xff;
++    default:
++        return 0;
++    }
++}
++
++/* Controller -> host. */
++static uint8_t gt911_recv(I2CSlave *i2c)
++{
++    Gt911State *s = GT911(i2c);
++    uint8_t value = 0;
++
++    s->reads++;
++    if (s->ptr == GT911_STATUS_REG) {
++        value = gt911_status(s);
++    } else if (s->ptr >= GT911_POINT_REG &&
++               s->ptr < GT911_POINT_REG + 8) {
++        value = gt911_point_byte(s, s->ptr);
++    }
++    s->ptr++;
++
++    if (s->trace && s->reads < 200) {
++        info_report("[GT911] R ptr=0x%04x -> 0x%02x", s->ptr - 1, value);
++    }
++    return value;
++}
++
++static void gt911_reset(DeviceState *dev)
++{
++    Gt911State *s = GT911(dev);
++
++    if (s->tap_timer) {
++        timer_del(s->tap_timer);
++    }
++    s->tap_kind = 0;
++    s->ptr = 0;
++    s->ptr_hi = 0;
++    s->write_count = 0;
++    s->touch_down = false;
++    s->home_down = false;
++    s->raw_x = 0;
++    s->raw_y = 0;
++    s->line_len = 0;
++}
++
++static void gt911_realize(DeviceState *dev, Error **errp)
++{
++    Gt911State *s = GT911(dev);
++
++    s->tap_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, gt911_tap_expired, s);
++    s->trace = getenv("XTEINK_TOUCH_TRACE") != NULL;
++    if (qemu_chr_fe_backend_connected(&s->chr)) {
++        s->chardev_connected = true;
++        qemu_chr_fe_set_handlers(&s->chr, gt911_can_read, gt911_receive,
++                                 NULL, NULL, s, NULL, true);
++    }
++}
++
++static void gt911_unrealize(DeviceState *dev)
++{
++    Gt911State *s = GT911(dev);
++
++    if (s->chardev_connected) {
++        qemu_chr_fe_set_handlers(&s->chr, NULL, NULL, NULL, NULL, NULL, NULL,
++                                 false);
++    }
++    timer_free(s->tap_timer);
++    s->tap_timer = NULL;
++}
++
++static Property gt911_properties[] = {
++    DEFINE_PROP_CHR("chardev", Gt911State, chr),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void gt911_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    k->event = gt911_event;
++    k->recv = gt911_recv;
++    k->send = gt911_send;
++    dc->realize = gt911_realize;
++    dc->unrealize = gt911_unrealize;
++    device_class_set_legacy_reset(dc, gt911_reset);
++    device_class_set_props(dc, gt911_properties);
++    dc->desc = "Goodix GT911 touch controller";
++}
++
++static const TypeInfo gt911_info = {
++    .name = TYPE_GT911,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Gt911State),
++    .class_init = gt911_class_init,
++};
++
++static void gt911_register_types(void)
++{
++    type_register_static(&gt911_info);
++}
++
++type_init(gt911_register_types)
+--- hw/i2c/meson.build
++++ hw/i2c/meson.build
+@@ -16,7 +16,9 @@ i2c_ss.add(when: 'CONFIG_ARM_SBCON_I2C', if_true: files('arm_sbcon_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_i2c.c'))
+-i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c'))
++i2c_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32_i2c.c',
++                                                         'gt911.c',
++                                                         'xteink_x4pro_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
+ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
+new file mode 100644
+--- /dev/null
++++ hw/i2c/xteink_x4pro_i2c.c
+@@ -0,0 +1,227 @@
++/*
++ * CW2017 fuel gauge and BM8563 RTC models for the Xteink X4 Pro.
++ *
++ * The CW2017 reports its running state in register 0x00 (0x0D), a 14-bit
++ * battery voltage in 0x02/0x03 (big endian), state of charge in 0x04, and
++ * keeps the 80-byte battery profile at 0x10..0x5F. The firmware verifies or
++ * uploads that profile and then reads SoC; the model stores the profile bytes
++ * so the verification path behaves like the hardware. A constant 80% SoC and
++ * 3900 mV are reported, which keeps the low-battery gate open in QEMU.
++ *
++ * Copyright (c) 2026 xteink-shelf fork
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/i2c/xteink_x4pro_i2c.h"
++
++/* ------------------------------------------------------------------------- */
++/* CW2017                                                                    */
++
++static void cw2017_init_regs(Cw2017State *s)
++{
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[0x00] = 0x0d;   /* running state: (ver & 0xFD) == 0x0D */
++    s->regs[0x02] = 0x30;   /* VCELL high: raw14 = 0x30c0 -> 3900 mV */
++    s->regs[0x03] = 0xc0;   /* VCELL low */
++    s->regs[0x04] = 80;     /* state of charge, percent */
++    s->regs[0x0b] = 0x00;   /* profile not loaded yet */
++}
++
++static void cw2017_reset(DeviceState *dev)
++{
++    Cw2017State *s = CW2017(dev);
++
++    cw2017_init_regs(s);
++    s->ptr = 0;
++    s->write_count = 0;
++}
++
++static int cw2017_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Cw2017State *s = CW2017(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->write_count = 0;
++    }
++    return 0;
++}
++
++static int cw2017_send(I2CSlave *i2c, uint8_t data)
++{
++    Cw2017State *s = CW2017(i2c);
++
++    s->writes++;
++    if (s->write_count == 0) {
++        s->ptr = data;
++    } else {
++        s->regs[s->ptr] = data;
++        s->ptr = (s->ptr + 1) % CW2017_REG_SIZE;
++    }
++    s->write_count++;
++    if (s->trace && s->writes < 400) {
++        info_report("[CW2017] W ptr=0x%02x byte=0x%02x", s->ptr, data);
++    }
++    return 0;
++}
++
++static uint8_t cw2017_recv(I2CSlave *i2c)
++{
++    Cw2017State *s = CW2017(i2c);
++    uint8_t value = s->regs[s->ptr];
++
++    s->reads++;
++    s->ptr = (s->ptr + 1) % CW2017_REG_SIZE;
++    if (s->trace && s->reads < 400) {
++        info_report("[CW2017] R -> 0x%02x", value);
++    }
++    return value;
++}
++
++static void cw2017_realize(DeviceState *dev, Error **errp)
++{
++    Cw2017State *s = CW2017(dev);
++
++    s->trace = getenv("XTEINK_I2C_TRACE") != NULL;
++    cw2017_init_regs(s);
++    s->ptr = 0;
++    s->write_count = 0;
++}
++
++static void cw2017_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    k->event = cw2017_event;
++    k->recv = cw2017_recv;
++    k->send = cw2017_send;
++    dc->realize = cw2017_realize;
++    device_class_set_legacy_reset(dc, cw2017_reset);
++    dc->desc = "CellWise CW2017 fuel gauge";
++}
++
++static const TypeInfo cw2017_info = {
++    .name = TYPE_CW2017,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Cw2017State),
++    .class_init = cw2017_class_init,
++};
++
++/* ------------------------------------------------------------------------- */
++/* BM8563                                                                    */
++
++static void bm8563_init_regs(Bm8563State *s)
++{
++    /* Fixed 2026-01-01 12:00:00 (Thursday, weekday 4) in BCD on the PCF8563
++     * register map: control/status 1/2 at 0x00/0x01, time registers
++     * 0x02..0x08 (seconds, minutes, hours, day, weekday, month, year) and
++     * CLKOUT at 0x0D. The firmware's freeink::Rtc reads seven bytes starting
++     * at 0x02 and rejects the time when seconds bit7 (VL) is set. */
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[0x00] = 0x00;   /* control/status 1 */
++    s->regs[0x01] = 0x00;   /* control/status 2 */
++    s->regs[0x02] = 0x00;   /* seconds, VL=0 */
++    s->regs[0x03] = 0x00;   /* minutes */
++    s->regs[0x04] = 0x12;   /* hours, 24h */
++    s->regs[0x05] = 0x01;   /* day (date) */
++    s->regs[0x06] = 0x04;   /* weekday: 0=Sunday, 4=Thursday */
++    s->regs[0x07] = 0x01;   /* month, century=0 */
++    s->regs[0x08] = 0x26;   /* year: 2026 */
++    s->regs[0x0d] = 0x00;   /* CLKOUT disabled */
++    s->regs[0x0e] = 0x00;   /* timer control */
++    s->regs[0x0f] = 0x00;   /* timer */
++}
++
++static void bm8563_reset(DeviceState *dev)
++{
++    Bm8563State *s = BM8563(dev);
++
++    bm8563_init_regs(s);
++    s->ptr = 0;
++    s->write_count = 0;
++}
++
++static int bm8563_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Bm8563State *s = BM8563(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->write_count = 0;
++    }
++    return 0;
++}
++
++static int bm8563_send(I2CSlave *i2c, uint8_t data)
++{
++    Bm8563State *s = BM8563(i2c);
++
++    s->writes++;
++    if (s->write_count == 0) {
++        s->ptr = data;
++    } else {
++        s->regs[s->ptr] = data;
++        s->ptr = (s->ptr + 1) % BM8563_REG_SIZE;
++    }
++    s->write_count++;
++    if (s->trace && s->writes < 200) {
++        info_report("[BM8563] W ptr=0x%02x byte=0x%02x", s->ptr, data);
++    }
++    return 0;
++}
++
++static uint8_t bm8563_recv(I2CSlave *i2c)
++{
++    Bm8563State *s = BM8563(i2c);
++    uint8_t value = s->regs[s->ptr];
++
++    s->reads++;
++    s->ptr = (s->ptr + 1) % BM8563_REG_SIZE;
++    if (s->trace && s->reads < 200) {
++        info_report("[BM8563] R -> 0x%02x", value);
++    }
++    return value;
++}
++
++static void bm8563_realize(DeviceState *dev, Error **errp)
++{
++    Bm8563State *s = BM8563(dev);
++
++    s->trace = getenv("XTEINK_I2C_TRACE") != NULL;
++    bm8563_init_regs(s);
++    s->ptr = 0;
++    s->write_count = 0;
++}
++
++static void bm8563_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    k->event = bm8563_event;
++    k->recv = bm8563_recv;
++    k->send = bm8563_send;
++    dc->realize = bm8563_realize;
++    device_class_set_legacy_reset(dc, bm8563_reset);
++    dc->desc = "NXP BM8563 real-time clock";
++}
++
++static const TypeInfo bm8563_info = {
++    .name = TYPE_BM8563,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Bm8563State),
++    .class_init = bm8563_class_init,
++};
++
++/* ------------------------------------------------------------------------- */
++
++static void xteink_x4pro_i2c_register_types(void)
++{
++    type_register_static(&cw2017_info);
++    type_register_static(&bm8563_info);
++}
++
++type_init(xteink_x4pro_i2c_register_types)
+--- include/hw/i2c/esp32_i2c.h
++++ include/hw/i2c/esp32_i2c.h
+@@ -24,6 +24,8 @@ typedef struct Esp32I2CState {
+     Fifo8 rx_fifo;
+     Fifo8 tx_fifo;
+     bool trans_ongoing;
++    /* Command encoding of the i2c v2 (RISC-V) controllers: READ=3, STOP=2. */
++    bool riscv_cmd_encoding;
+ 
+     uint32_t ctr_reg;
+     uint32_t timeout_reg;
+@@ -97,13 +99,28 @@ REG32(I2C_CMD, 0x58);
+     FIELD(I2C_CMD, DONE, 31, 1);
+ /* 15 more command registers omitted */
+ 
+-/* I2C_CMD.OPCODE values */
++/* I2C_CMD.OPCODE values.
++ *
++ * The original ESP32 (Xtensa, i2c v1) encodes a repeated START as 0, READ as 2
++ * and STOP as 3. The ESP32-C3 — like the other RISC-V parts and i2c v2 in
++ * general — encodes a repeated START as 6, but also *swaps* READ and STOP:
++ * READ is 3 and STOP is 2 (hal/esp32c3/include/hal/i2c_ll.h:
++ * I2C_LL_CMD_READ 3, I2C_LL_CMD_STOP 2).
++ *
++ * The model is shared by both families, so the encoding is selected per
++ * instance through the "riscv-cmd-encoding" property, which the C3 machine
++ * sets. Getting this wrong is silent: a READ decoded as STOP ends the
++ * transaction early, TRANS_COMPLETE is raised with an empty RX FIFO, and the
++ * driver reports a failed transfer instead of a bus error. */
+ typedef enum {
+-    I2C_OPCODE_RSTART = 0,
+-    I2C_OPCODE_WRITE  = 1,
+-    I2C_OPCODE_READ   = 2,
+-    I2C_OPCODE_STOP   = 3,
+-    I2C_OPCODE_END    = 4,
++    I2C_OPCODE_RSTART    = 0,   /* i2c v1 (Xtensa ESP32) */
++    I2C_OPCODE_WRITE     = 1,
++    I2C_OPCODE_READ      = 2,
++    I2C_OPCODE_STOP      = 3,
++    I2C_OPCODE_END       = 4,
++    I2C_OPCODE_RSTART_C3 = 6,   /* i2c v2 (ESP32-C3 and other RISC-V parts) */
++    I2C_OPCODE_STOP_C3   = 2,   /* same value as I2C_OPCODE_READ above */
++    I2C_OPCODE_READ_C3   = 3,   /* same value as I2C_OPCODE_STOP above */
+ } i2c_opcode_t;
+ 
+ #endif /* ESP32_I2C_H */
+new file mode 100644
+--- /dev/null
++++ include/hw/i2c/gt911.h
+@@ -0,0 +1,68 @@
++/*
++ * Goodix GT911 capacitive touch controller, I2C slave model.
++ *
++ * The X4 Pro firmware polls the controller over the shared I2C bus (address
++ * 0x5D, report format with coordinates starting at byte 0 and a Home key bit
++ * in the status register). No reset/INT wiring is needed by the model: the
++ * firmware's reset dance only selects the address, and the driver then polls
++ * status/point registers and clears the buffer-ready bit.
++ *
++ * Touch and Home-key events are injected through an optional chardev with a
++ * small line protocol:
++ *
++ *   down X Y          touch contact at raw controller coordinates
++ *   move X Y          move an active contact
++ *   up                release the touch
++ *   tap X Y [ms]      press and release after ms (default 120)
++ *   home              press the capacitive Home key
++ *   home-up           release the Home key
++ *   home-tap [ms]     press and release Home after ms (default 120)
++ *
++ * The coordinates are the raw GT911 X/Y values; tools/qemu/x4proemu.py maps
++ * display coordinates to this raw frame before sending them.
++ *
++ * Copyright (c) 2026 xteink-shelf fork
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#pragma once
++
++#include "hw/i2c/i2c.h"
++#include "qemu/timer.h"
++#include "chardev/char-fe.h"
++
++#define TYPE_GT911 "i2c.gt911"
++#define GT911(obj) OBJECT_CHECK(Gt911State, (obj), TYPE_GT911)
++
++#define GT911_STATUS_REG        0x814e
++#define GT911_POINT_REG         0x8150
++#define GT911_IRQ_MASK          0x3f
++#define GT911_LINE_MAX          128
++
++typedef struct Gt911State {
++    I2CSlave parent_obj;
++
++    CharBackend chr;
++    QEMUTimer *tap_timer;
++    int tap_kind;                /* 0 none, 1 touch release, 2 home release */
++    bool chardev_connected;
++
++    uint8_t ptr_hi;
++    uint16_t ptr;
++    uint32_t write_count;
++    uint64_t reads;
++    uint64_t writes;
++
++    bool touch_down;
++    bool home_down;
++    uint16_t raw_x;
++    uint16_t raw_y;
++
++    char line[GT911_LINE_MAX];
++    uint32_t line_len;
++
++    bool trace;
++} Gt911State;
+new file mode 100644
+--- /dev/null
++++ include/hw/i2c/xteink_x4pro_i2c.h
+@@ -0,0 +1,51 @@
++/*
++ * Small I2C slave models for the Xteink X4 Pro board: CW2017 fuel gauge and
++ * BM8563 real-time clock. Both are one-byte-register-indexed devices on the
++ * shared I2C bus.
++ *
++ * Copyright (c) 2026 xteink-shelf fork
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#pragma once
++
++#include "hw/i2c/i2c.h"
++
++#define TYPE_CW2017 "i2c.cw2017"
++#define CW2017(obj) OBJECT_CHECK(Cw2017State, (obj), TYPE_CW2017)
++
++#define CW2017_REG_SIZE         0x60
++#define CW2017_REG_VERSION      0x00
++#define CW2017_REG_SOC          0x04
++#define CW2017_REG_CONFIG       0x0b
++#define CW2017_REG_BATINFO      0x10
++
++typedef struct Cw2017State {
++    I2CSlave parent_obj;
++
++    uint8_t regs[CW2017_REG_SIZE];
++    uint8_t ptr;
++    uint32_t write_count;
++    uint64_t reads;
++    uint64_t writes;
++    bool trace;
++} Cw2017State;
++
++#define TYPE_BM8563 "i2c.bm8563"
++#define BM8563(obj) OBJECT_CHECK(Bm8563State, (obj), TYPE_BM8563)
++
++#define BM8563_REG_SIZE         0x20
++
++typedef struct Bm8563State {
++    I2CSlave parent_obj;
++
++    uint8_t regs[BM8563_REG_SIZE];
++    uint8_t ptr;
++    uint32_t write_count;
++    uint64_t reads;
++    uint64_t writes;
++    bool trace;
++} Bm8563State;

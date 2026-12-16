@@ -11,7 +11,7 @@
 
 enum class SettingType { TOGGLE, ENUM, ACTION, VALUE, STRING };
 
-enum class SettingDeviceTarget { BOTH, X3, X4 };
+enum class SettingDeviceTarget { BOTH, X3, X4, X4PRO };
 
 enum class SettingAction {
   None,
