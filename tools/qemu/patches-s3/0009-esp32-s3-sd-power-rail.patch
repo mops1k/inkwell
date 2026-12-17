@@ -1,0 +1,131 @@
+--- include/hw/sd/sd.h
++++ include/hw/sd/sd.h
+@@ -205,6 +205,12 @@
+  * to them, selected by the guest reprogramming GPIO line routing.
+  */
+ void sdbus_reparent_card(SDBus *from, SDBus *to);
++/**
++ * sdbus_reset_card: Cold-reset the card attached to the bus, if any.
++ * Used by controllers when the card power rail is cycled: a real card
++ * loses its state and needs the CMD0/CMD8/ACMD41 sequence again.
++ */
++bool sdbus_reset_card(SDBus *sd);
+ 
+ /* Functions to be used by SD devices to report back to qdevified controllers */
+ void sdbus_set_inserted(SDBus *sd, bool inserted);
+--- hw/sd/core.c
++++ hw/sd/core.c
+@@ -233,6 +233,17 @@
+     }
+ }
+ 
++bool sdbus_reset_card(SDBus *sdbus)
++{
++    SDState *card = get_card(sdbus);
++
++    if (!card) {
++        return false;
++    }
++    device_cold_reset(DEVICE(card));
++    return true;
++}
++
+ void sdbus_reparent_card(SDBus *from, SDBus *to)
+ {
+     SDState *card = get_card(from);
+--- include/hw/sd/dwc_sdmmc.h
++++ include/hw/sd/dwc_sdmmc.h
+@@ -51,7 +51,10 @@
+ 
+     size_t bytes_left;
+ 
+-
++    /* Card power rail (GPIO5 on X4 Pro, active-low). When off, commands get
++     * no response and DMA moves no data, matching an empty slot. */
++    bool powered;
++    bool power_active_low;
+ } DWCSDMMCState;
+ 
+ #define TYPE_DWC_SDMMC  "dwc_sdmmc"
+--- hw/sd/dwc_sdmmc.c
++++ hw/sd/dwc_sdmmc.c
+@@ -244,7 +244,12 @@
+     request.cmd = hw_cmd.cmd_index;
+     request.arg = s->cmdarg;
+ 
+-    rlen = sdbus_do_command(&s->sdbus, &request, resp);
++    if (!s->powered) {
++        /* Unpowered card: no response on the bus. */
++        rlen = 0;
++    } else {
++        rlen = sdbus_do_command(&s->sdbus, &request, resp);
++    }
+     s->rintsts |= SDMMC_INTMASK_CMD_DONE;
+     if (rlen < 0) {
+         DEBUG("%s: error: rlen=%d\n", __func__, rlen);
+@@ -347,6 +352,10 @@
+     bool is_write = hw_cmd.rw == 1;
+     uint32_t bytes_done = 0;
+ 
++    if (!s->powered) {
++        return;
++    }
++
+     if (s->bytcnt == 0 || s->blksiz == 0 ||
+         !FIELD_EX32(s->ctrl, SDMMC_CTRL, DMAEN)) {
+         DEBUG("%s: nothing to do (bytcnt=%d, blksiz=%d)\n", __func__, s->bytcnt, s->blksiz);
+@@ -533,14 +542,30 @@
+ 
+ 
+ 
++static void dwc_sdmmc_power_line(void *opaque, int n, int level)
++{
++    DWCSDMMCState *s = DWC_SDMMC(opaque);
++    bool on = s->power_active_low ? !level : !!level;
++
++    if (on == s->powered) {
++        return;
++    }
++    s->powered = on;
++    /* A rail cycle resets the card; the host controller itself stays up. */
++    sdbus_reset_card(&s->sdbus);
++    info_report("[X4SD] SD power %s (GPIO5=%d)", on ? "on" : "off", level);
++}
++
+ static Property dwc_sdmmc_properties[] = {
+-        DEFINE_PROP_END_OF_LIST(),
++    DEFINE_PROP_BOOL("power-active-low", DWCSDMMCState, power_active_low, false),
++    DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+ static void dwc_sdmmc_init(Object *obj)
+ {
+     DWCSDMMCState *s = DWC_SDMMC(obj);
+ 
++    qdev_init_gpio_in(DEVICE(s), dwc_sdmmc_power_line, 1);
+     qbus_init(&s->sdbus, sizeof(s->sdbus),
+                         TYPE_SD_BUS, DEVICE(s), "sd-bus");
+ 
+--- hw/xtensa/esp32s3.c
++++ hw/xtensa/esp32s3.c
+@@ -797,6 +797,8 @@
+     MemoryRegion *sys_mem = get_system_memory();
+     Esp32s3MachineState *ms = ESP32S3_MACHINE(machine);
+     object_initialize_child(OBJECT(ms), "soc", &ms->esp32s3, TYPE_ESP32S3_SOC);
++    /* X4 Pro SD rail enable (GPIO5) is active-low. */
++    qdev_prop_set_bit(DEVICE(&ms->esp32s3.sdmmc), "power-active-low", true);
+     object_initialize_child(OBJECT(ms), "gpspi2", &ms->gpspi2,
+                             TYPE_ESP32S3_GPSPI);
+     object_initialize_child(OBJECT(ms), "i2c", &ms->i2c, TYPE_ESP32_I2C);
+@@ -1166,6 +1168,11 @@
+             sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->ledc), 0), 1);
+     }
+ 
++    /* X4 Pro card power rail enable: GPIO5 active-low. The model starts
++     * unpowered and turns on when the firmware pulses GPIO5 HIGH->LOW. */
++    qdev_connect_gpio_out(DEVICE(&ss->gpio), 5,
++                          qdev_get_gpio_in(DEVICE(&ss->sdmmc), 0));
++
+     esp32s3_machine_init_sd(ms);
+ 
+     /* Need MMU initialized prior to ELF loading,

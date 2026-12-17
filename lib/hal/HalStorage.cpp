@@ -300,6 +300,13 @@ class HalStorage::StorageLock {
   HalSpiBus::Lock spiLock;
 };
 
+void HalStorage::prepareForDeepSleep() {
+  if (!storageMutex) return;
+  StorageLock lock;
+  SDCard.shutdown();
+  initialized = SDCard.ready();
+}
+
 #define HAL_STORAGE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;               \
   return SDCard.method(__VA_ARGS__);
@@ -355,10 +362,17 @@ uint64_t HalStorage::sdUsedBytes() {
   return SDCard.sdUsedBytes();
 }
 
+bool HalStorage::sdUsedBytes(uint64_t& usedBytes) {
+  usedBytes = 0;
+  if (!initialized) return false;
+  StorageLock lock;
+  return SDCard.sdUsedBytes(usedBytes);
+}
+
 uint64_t HalStorage::sdFreeBytes() {
   uint64_t total = sdTotalBytes();
-  uint64_t used = sdUsedBytes();
-  if (total <= used) return 0;
+  uint64_t used = 0;
+  if (!sdUsedBytes(used) || total <= used) return 0;
   return total - used;
 }
 
@@ -412,6 +426,16 @@ bool HalStorage::remove(const char* path) {
 bool HalStorage::rename(const char* oldPath, const char* newPath) {
   if (!initialized) return false;
   HAL_STORAGE_WRAPPED_CALL(rename, oldPath, newPath);
+}
+
+bool HalStorage::recoverWrittenFile(const char* path) {
+  if (!initialized) return false;
+  HAL_STORAGE_WRAPPED_CALL(recoverWrittenFile, path);
+}
+
+bool HalStorage::replaceFile(const char* tmpPath, const char* path) {
+  if (!initialized) return false;
+  HAL_STORAGE_WRAPPED_CALL(replaceFile, tmpPath, path);
 }
 
 bool HalStorage::rmdir(const char* path) {

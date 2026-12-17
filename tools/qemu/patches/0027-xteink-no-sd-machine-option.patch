@@ -8,10 +8,15 @@
  #include "hw/qdev-properties.h"
  #include "hw/qdev-properties-system.h"
  #include "chardev/char.h"
-@@ -114,6 +115,13 @@
-      * ssi-sd peripheral and its card object are not created, so card init sees
-      * the same "no card" behaviour as the real board. */
-     bool no_sd_card;
+@@ -109,6 +110,18 @@
+      * the panel itself and -global cannot address a type name with a dot in it
+      * ("xteink.uc8253"), so the id is resolved with qemu_chr_find() at init. */
+     char *panel_chr_id;
++
++    /* -machine esp32c3,xteink-no-sd=on leaves the microSD slot empty: the
++     * ssi-sd peripheral and its card object are not created, so card init sees
++     * the same "no card" behaviour as the real board. */
++    bool no_sd_card;
 +
 +    /* XTEINK_SD_INSERT_MS=N delays attaching the -drive if=sd card object by N
 +     * real milliseconds, modelling a card inserted after boot so the no-SD
@@ -22,7 +27,7 @@
  };
  
  /* Fake register used by ESP-IDF application to determine whether the code is running on real hardware or on QEMU */
-@@ -131,6 +139,18 @@
+@@ -126,6 +139,18 @@
   * to the specific class we defined above: Esp32C3MachineState. */
  OBJECT_DECLARE_SIMPLE_TYPE(Esp32C3MachineState, ESP32C3_MACHINE)
  
@@ -41,21 +46,58 @@
  /* Memory entries for ESP32-C3 */
  enum MemoryRegions {
      ESP32C3_MEMREGION_IROM,
-@@ -363,6 +383,8 @@
-         /* The card itself; -drive if=sd supplies the image, otherwise the card is
-          * present but empty, which is enough to get past card identification. */
-         dinfo = drive_get(IF_SD, 0, 0);
+@@ -342,30 +367,47 @@
+ 
+     /* microSD card in SPI mode, sharing SCLK/MOSI with the panel. The SSI card
+      * model has no public header; it is created by type name, like the other
+-     * boards in the tree do. */
+-    sd = qdev_new("ssi-sd");
+-    /* Distinct bus address from the panel: the SSI bus rejects two peripherals
+-     * that claim the same CS index. The index is only a bus address here, the
+-     * real chip selects come from the GPIO matrix. */
+-    qdev_prop_set_uint8(sd, "cs", 1);
+-    qdev_realize_and_unref(sd, BUS(spi_bus), &error_fatal);
+-    qdev_connect_gpio_out(gpio, 12, qdev_get_gpio_in_named(sd, SSI_GPIO_CS, 0));
+-    qemu_irq_raise(qdev_get_gpio_in_named(sd, SSI_GPIO_CS, 0));
+-
+-    /* The card itself; -drive if=sd supplies the image, otherwise the card is
+-     * present but empty, which is enough to get past card identification. */
+-    dinfo = drive_get(IF_SD, 0, 0);
+-    /* SPI mode, not the native 4-bit protocol: ssi-sd speaks SPI, and only the
+-     * SPI protocol table answers CMD0 with R1 = idle. With TYPE_SD_CARD the
+-     * native protocol returns "no response" for CMD0, ssi-sd translates that
+-     * into R1 = 0x04 (illegal command) and SdFat loops on CMD0 forever. */
+-    card = qdev_new(TYPE_SD_CARD_SPI);
+-    if (dinfo) {
+-        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+-                                &error_fatal);
++     * boards in the tree do. With xteink-no-sd the slot is empty and nothing is
++     * attached to GPIO12, so the firmware's card probe fails instead of mounting
++     * a phantom empty card. */
++    if (!ms->no_sd_card) {
++        sd = qdev_new("ssi-sd");
++        /* Distinct bus address from the panel: the SSI bus rejects two peripherals
++         * that claim the same CS index. The index is only a bus address here, the
++         * real chip selects come from the GPIO matrix. */
++        qdev_prop_set_uint8(sd, "cs", 1);
++        qdev_realize_and_unref(sd, BUS(spi_bus), &error_fatal);
++        qdev_connect_gpio_out(gpio, 12, qdev_get_gpio_in_named(sd, SSI_GPIO_CS, 0));
++        qemu_irq_raise(qdev_get_gpio_in_named(sd, SSI_GPIO_CS, 0));
++
++        /* The card itself; -drive if=sd supplies the image, otherwise the card is
++         * present but empty, which is enough to get past card identification. */
++        dinfo = drive_get(IF_SD, 0, 0);
 +        const char *insert_env = getenv("XTEINK_SD_INSERT_MS");
 +        unsigned long insert_ms = insert_env && *insert_env ? strtoul(insert_env, NULL, 0) : 0;
-         /* SPI mode, not the native 4-bit protocol: ssi-sd speaks SPI, and only the
-          * SPI protocol table answers CMD0 with R1 = idle. With TYPE_SD_CARD the
-          * native protocol returns "no response" for CMD0, ssi-sd translates that
-@@ -372,8 +394,19 @@
-             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
-                                     &error_fatal);
-         }
--        qdev_realize_and_unref(card,
--                               qdev_get_child_bus(sd, "sd-bus"), &error_fatal);
++        /* SPI mode, not the native 4-bit protocol: ssi-sd speaks SPI, and only the
++         * SPI protocol table answers CMD0 with R1 = idle. With TYPE_SD_CARD the
++         * native protocol returns "no response" for CMD0, ssi-sd translates that
++         * into R1 = 0x04 (illegal command) and SdFat loops on CMD0 forever. */
++        card = qdev_new(TYPE_SD_CARD_SPI);
++        if (dinfo) {
++            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
++                                    &error_fatal);
++        }
 +        if (dinfo && insert_ms > 0) {
 +            /* Keep the card object (and its drive attachment) alive but off the
 +             * SD bus until the insertion timer fires. */
@@ -70,5 +112,40 @@
 +                                   qdev_get_child_bus(sd, "sd-bus"), &error_fatal);
 +        }
      }
+-    qdev_realize_and_unref(card,
+-                           qdev_get_child_bus(sd, "sd-bus"), &error_fatal);
  }
  
+ static void esp32c3_init_openeth(Esp32C3MachineState *ms)
+@@ -854,6 +896,20 @@
+     ms->panel_chr_id = g_strdup(value);
+ }
+ 
++static bool esp32c3_machine_get_no_sd(Object *obj, Error **errp)
++{
++    Esp32C3MachineState *ms = ESP32C3_MACHINE(obj);
++
++    return ms->no_sd_card;
++}
++
++static void esp32c3_machine_set_no_sd(Object *obj, bool value, Error **errp)
++{
++    Esp32C3MachineState *ms = ESP32C3_MACHINE(obj);
++
++    ms->no_sd_card = value;
++}
++
+ /* Initialize machine type */
+ static void esp32c3_machine_class_init(ObjectClass *oc, void *data)
+ {
+@@ -872,6 +928,10 @@
+     object_class_property_add_str(oc, "xteink-panel",
+                                   esp32c3_machine_get_panel,
+                                   esp32c3_machine_set_panel);
++    /* Leave the microSD slot empty: -machine esp32c3,xteink-no-sd=on. */
++    object_class_property_add_bool(oc, "xteink-no-sd",
++                                   esp32c3_machine_get_no_sd,
++                                   esp32c3_machine_set_no_sd);
+ }
+ 
+ /* Create a new type of machine ("child class") */

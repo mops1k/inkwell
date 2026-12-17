@@ -626,6 +626,9 @@ void enterDeepSleep(bool fromTimeout = false) {
     LOG_ERR("SLP", "Could not save short-wake provenance; an already-released tap may be rejected");
   }
   sleepCalendarSyncMarker = 0;
+  // Flush the volume and release the SD host/bus pads after every file user has
+  // stopped (goToSleep/saveSleepFrameBuffer above), before the rails are cut.
+  Storage.prepareForDeepSleep();
   powerManager.startDeepSleep(gpio, keepLpAlive);
 }
 

@@ -20,6 +20,11 @@ class HalStorage {
   // is ready; a no-op true when it already is.
   bool remount();
   bool ready() const;
+  // Stop the SD card for deep sleep: flush the volume, unmount, stop the SDMMC
+  // host, and release the bus pads (SPI boards only flush). Call after all file
+  // users have stopped; open HalFiles become invalid. A wake resets the MCU and
+  // mounts storage again through begin().
+  void prepareForDeepSleep();
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. Returns empty string on failure.
   String readFile(const char* path);
@@ -40,6 +45,11 @@ class HalStorage {
   bool exists(const char* path);
   bool remove(const char* path);
   bool rename(const char* oldPath, const char* newPath);
+  // Restore the previous complete write after interrupted publication.
+  // Use only for paths owned by writeFile(), whose .tmp/.bak siblings are reserved.
+  bool recoverWrittenFile(const char* path);
+  // Publish a closed, complete caller-owned temporary using the reserved .bak sibling.
+  bool replaceFile(const char* tmpPath, const char* path);
   bool rmdir(const char* path);
 
   bool openFileForRead(const char* moduleName, const char* path, HalFile& file);
@@ -53,6 +63,8 @@ class HalStorage {
 
   uint64_t sdTotalBytes() const;
   uint64_t sdUsedBytes();
+  // Checked form: false if unmounted or the FAT scan failed; usedBytes is then 0.
+  bool sdUsedBytes(uint64_t& usedBytes);
   uint64_t sdFreeBytes();
 
   // Diagnostic only, filled in when begin() gave up: the card command the manual SPI

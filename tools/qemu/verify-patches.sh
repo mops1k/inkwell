@@ -2,9 +2,9 @@
 # Round-trip check of the fork patch set (Q4/Q5/Q6/Q7).
 #
 #   1. unpack the pristine Espressif tarball into build/qemu/q4/verify
-#   2. apply 0001..0025 with `patch -p0 --forward` (must be 0 failures)
+#   2. apply all patches with `patch -p0 --forward` (must be 0 failures)
 #   3. compare md5 of every file any patch touches with the working tree
-#   4. reverse 0025..0017 and compare the Q4/Q5/Q6/Q7 files with the pre-Q4 tree
+#   4. reverse the post-pre-Q4 patches and compare Q4/Q5/Q6/Q7 files with the pre-Q4 tree
 #
 # The pre-Q4 reference (build/qemu/q4/clean) is a second copy of the tarball with
 # 0001..0016 applied; a mismatch there means Q4, Q5, Q6 or Q7 changed something
@@ -51,7 +51,7 @@ if [ "$MAKE_PRE" = "1" ] || [ ! -d "$PRE" ]; then
   fi
 fi
 
-echo "== applying 0001..0025"
+echo "== applying all patches"
 fails=0
 for p in "$PATCHES"/00*.patch; do
   out=$(cd "$V" && patch -p0 --forward < "$p" 2>&1)
@@ -77,9 +77,9 @@ for f in $files; do
 done
 echo "TOUCHED_FILES=$(echo "$files" | wc -l) MISMATCHES=$mismatch"
 
-echo "== reverse 0027 and 0025..0017 -> compare with pre-Q4 tree"
+echo "== reverse 0028, 0027 and 0025..0017 -> compare with pre-Q4 tree"
 revfail=0
-for p in "$PATCHES"/0027-*.patch $(ls -r "$PATCHES"/00{17,18,19,20,21,22,23,24,25}-*.patch); do
+for p in "$PATCHES"/0028-*.patch "$PATCHES"/0027-*.patch $(ls -r "$PATCHES"/00{17,18,19,20,21,22,23,24,25}-*.patch); do
   out=$(cd "$V" && patch -p0 -R < "$p" 2>&1)
   rc=$?
   printf '%-60s reverse rc=%s\n' "$(basename "$p")" "$rc"
